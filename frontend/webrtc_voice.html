@@ -1,0 +1,133 @@
+<!DOCTYPE html>
+<html>
+
+<head>
+    <meta charset="UTF-8">
+    <title>Voice Assistant</title>
+
+    <style>
+        body {
+            font-family: Arial;
+            background: #0f172a;
+            color: white;
+            text-align: center;
+        }
+
+        #mic {
+            margin-top: 40px;
+            font-size: 30px;
+            padding: 20px;
+            border-radius: 50%;
+            border: none;
+            background: #2563eb;
+            color: white;
+            cursor: pointer;
+        }
+
+        #status {
+            margin-top: 20px;
+        }
+    </style>
+
+</head>
+
+<body>
+
+    <h1>🎤 Voice Banking Assistant</h1>
+
+    <button id="mic">🎤</button>
+
+    <div id="status">Ready</div>
+
+    <script>
+
+        let pc
+        let stream
+        let listening = false
+
+        const micBtn = document.getElementById("mic")
+        const status = document.getElementById("status")
+
+
+        async function startVoice() {
+
+            status.innerText = "🔴 Listening..."
+
+            stream = await navigator.mediaDevices.getUserMedia({ audio: true })
+
+            pc = new RTCPeerConnection()
+
+            stream.getTracks().forEach(track => {
+                pc.addTrack(track, stream)
+            })
+
+            pc.ontrack = (event) => {
+                status.innerText = "🔊 Speaking..."
+
+                const audio = document.createElement("audio")
+                audio.srcObject = event.streams[0]
+                audio.autoplay = true
+            }
+
+            const offer = await pc.createOffer()
+
+            await pc.setLocalDescription(offer)
+
+            const res = await fetch("http://localhost:8000/rtc/webrtc/offer", {
+                method: "POST",
+                headers: {
+                    "Content-Type": "application/json"
+                },
+                body: JSON.stringify({
+                    sdp: offer.sdp,
+                    type: offer.type
+                })
+            })
+
+            const answer = await res.json()
+
+            await pc.setRemoteDescription(answer)
+
+            listening = true
+        }
+
+
+        function stopVoice() {
+
+            status.innerText = "🧠 Processing..."
+
+            stream.getTracks().forEach(track => track.stop())
+
+            pc.close()
+
+            listening = false
+
+            setTimeout(() => {
+                status.innerText = "🎤 Ready"
+            }, 2000)
+        }
+
+
+        micBtn.onclick = async () => {
+
+            if (!listening) {
+
+                await startVoice()
+
+                micBtn.innerText = "⏹"
+
+            } else {
+
+                stopVoice()
+
+                micBtn.innerText = "🎤"
+
+            }
+
+        }
+
+    </script>
+
+</body>
+
+</html>

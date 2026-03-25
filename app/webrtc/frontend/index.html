@@ -1,0 +1,578 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Voice AI Kiosk | Silicon Mode</title>
+    <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;600&display=swap" rel="stylesheet">
+    <style>
+        :root {
+            --primary: #4f46e5;
+            --primary-glow: rgba(79, 70, 229, 0.4);
+            --danger: #ef4444;
+            --danger-glow: rgba(239, 68, 68, 0.4);
+            --bg: #0b0f19;
+            --card-glass: rgba(17, 24, 39, 0.65);
+            --text-main: #f8fafc;
+            --text-muted: #94a3b8;
+        }
+
+        body {
+            margin: 0;
+            font-family: 'Outfit', sans-serif;
+            background: linear-gradient(135deg, var(--bg) 0%, #1e1b4b 100%);
+            color: var(--text-main);
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            height: 100vh;
+            overflow: hidden;
+            box-sizing: border-box;
+        }
+
+        .kiosk-container {
+            width: 90%;
+            max-width: 700px;
+            height: 85vh;
+            background: var(--card-glass);
+            backdrop-filter: blur(16px);
+            -webkit-backdrop-filter: blur(16px);
+            border: 1px solid rgba(255, 255, 255, 0.08);
+            border-radius: 30px;
+            padding: 40px;
+            box-shadow: 0 25px 50px -12px rgba(0, 0, 0, 0.5),
+                inset 0 1px 0 rgba(255, 255, 255, 0.1);
+            display: flex;
+            flex-direction: column;
+            gap: 30px;
+        }
+
+        .header {
+            text-align: center;
+        }
+
+        .header h1 {
+            margin: 0;
+            font-size: 28px;
+            font-weight: 600;
+            background: linear-gradient(to right, #a5b4fc, #c084fc);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+            letter-spacing: 0.5px;
+        }
+
+        /* Status Ring UI */
+        .ring-container {
+            position: relative;
+            width: 120px;
+            height: 120px;
+            margin: 0 auto;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+        }
+
+        .status-ring {
+            position: absolute;
+            width: 100%;
+            height: 100%;
+            border-radius: 50%;
+            border: 2px solid rgba(255, 255, 255, 0.1);
+            transition: all 0.3s ease;
+        }
+
+        .ring-container.listening .status-ring {
+            border-color: #22c55e;
+            box-shadow: 0 0 20px rgba(34, 197, 94, 0.4);
+            animation: breathe 2.5s infinite ease-in-out;
+        }
+
+        .ring-container.speaking .status-ring {
+            border-color: #c084fc;
+            box-shadow: 0 0 25px rgba(192, 132, 252, 0.5);
+            animation: pulse-fast 1.2s infinite ease-in-out;
+        }
+
+        .mic-icon {
+            width: 40px;
+            height: 40px;
+            color: var(--text-muted);
+            transition: color 0.3s;
+            z-index: 2;
+        }
+
+        .ring-container.listening .mic-icon {
+            color: #22c55e;
+        }
+
+        .ring-container.speaking .mic-icon {
+            color: #c084fc;
+        }
+
+        .status-text {
+            text-align: center;
+            font-size: 15px;
+            height: 20px;
+            color: var(--text-muted);
+            font-weight: 300;
+            margin-top: -15px;
+            text-transform: uppercase;
+            letter-spacing: 1.5px;
+        }
+
+        /* Chat Log */
+        #chat-history {
+            flex-grow: 1;
+            overflow-y: auto;
+            display: flex;
+            flex-direction: column;
+            gap: 16px;
+            padding: 20px;
+            background: rgba(0, 0, 0, 0.25);
+            border-radius: 20px;
+            border: 1px solid rgba(255, 255, 255, 0.03);
+            scroll-behavior: smooth;
+        }
+
+        /* Scrollbar aesthetics */
+        #chat-history::-webkit-scrollbar {
+            width: 6px;
+        }
+
+        #chat-history::-webkit-scrollbar-track {
+            background: transparent;
+        }
+
+        #chat-history::-webkit-scrollbar-thumb {
+            background: rgba(255, 255, 255, 0.1);
+            border-radius: 10px;
+        }
+
+        .msg-container {
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
+            animation: fadeIn 0.4s cubic-bezier(0.16, 1, 0.3, 1);
+        }
+
+        .msg {
+            max-width: 85%;
+            padding: 14px 20px;
+            border-radius: 20px;
+            font-size: 16px;
+            line-height: 1.5;
+            font-weight: 300;
+            position: relative;
+        }
+
+        .user-label {
+            font-size: 11px;
+            color: var(--text-muted);
+            margin-left: 20px;
+            text-transform: uppercase;
+            letter-spacing: 1px;
+        }
+
+        .bot-label {
+            font-size: 11px;
+            color: #a5b4fc;
+            margin-left: 20px;
+            text-transform: uppercase;
+            letter-spacing: 1px;
+        }
+
+        .user-msg {
+            align-self: flex-end;
+            background: rgba(79, 70, 229, 0.15);
+            border: 1px solid rgba(79, 70, 229, 0.3);
+            border-bottom-right-radius: 4px;
+            color: #e0e7ff;
+        }
+
+        .user-msg-container {
+            align-items: flex-end;
+        }
+
+        .user-msg-container .user-label {
+            margin-right: 20px;
+            margin-left: 0;
+        }
+
+        .bot-msg {
+            align-self: flex-start;
+            background: rgba(255, 255, 255, 0.05);
+            border: 1px solid rgba(255, 255, 255, 0.1);
+            border-bottom-left-radius: 4px;
+            color: #f8fafc;
+        }
+
+        .msg a {
+            color: #a5b4fc;
+            text-decoration: none;
+            border-bottom: 1px dashed rgba(165, 180, 252, 0.4);
+            transition: all 0.2s;
+            font-weight: 400;
+        }
+
+        .msg a:hover {
+            color: #c084fc;
+            border-bottom-color: #c084fc;
+            background: rgba(192, 132, 252, 0.1);
+            border-radius: 2px;
+        }
+
+        /* Interactive Controls */
+        .controls {
+            display: flex;
+            justify-content: center;
+            margin-top: auto;
+        }
+
+        #action-btn {
+            background: var(--primary);
+            color: white;
+            border: none;
+            padding: 18px 40px;
+            border-radius: 50px;
+            font-size: 16px;
+            font-weight: 600;
+            font-family: 'Outfit';
+            cursor: pointer;
+            transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1);
+            display: flex;
+            align-items: center;
+            gap: 12px;
+            box-shadow: 0 10px 20px -5px var(--primary-glow);
+            letter-spacing: 0.5px;
+        }
+
+        #action-btn:hover {
+            transform: translateY(-2px);
+            box-shadow: 0 15px 25px -5px var(--primary-glow);
+            filter: brightness(1.1);
+        }
+
+        #action-btn.active-state {
+            background: var(--danger);
+            box-shadow: 0 10px 20px -5px var(--danger-glow);
+        }
+
+        #action-btn.active-state:hover {
+            box-shadow: 0 15px 25px -5px var(--danger-glow);
+        }
+
+        #action-btn:active {
+            transform: translateY(1px);
+        }
+
+        #action-btn .icon {
+            width: 20px;
+            height: 20px;
+            transition: transform 0.3s;
+        }
+
+        /* Animations */
+        @keyframes fadeIn {
+            from {
+                opacity: 0;
+                transform: translateY(10px);
+            }
+
+            to {
+                opacity: 1;
+                transform: translateY(0);
+            }
+        }
+
+        @keyframes breathe {
+            0% {
+                transform: scale(1);
+                opacity: 0.8;
+            }
+
+            50% {
+                transform: scale(1.15);
+                opacity: 0.3;
+            }
+
+            100% {
+                transform: scale(1);
+                opacity: 0.8;
+            }
+        }
+
+        @keyframes pulse-fast {
+            0% {
+                transform: scale(1);
+                opacity: 0.9;
+            }
+
+            50% {
+                transform: scale(1.08);
+                opacity: 0.5;
+            }
+
+            100% {
+                transform: scale(1);
+                opacity: 0.9;
+            }
+        }
+
+        audio {
+            display: none;
+        }
+    </style>
+</head>
+
+<body>
+
+    <div class="kiosk-container">
+        <div class="header">
+            <h1>Your Banking Assistant</h1>
+        </div>
+
+        <div class="ring-container" id="ring-ui">
+            <div class="status-ring"></div>
+            <svg class="mic-icon" id="mic-icon" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                    d="M19 11a7 7 0 01-7 7m0 0a7 7 0 01-7-7m7 7v4m0 0H8m4 0h4m-4-8a3 3 0 01-3-3V5a3 3 0 116 0v6a3 3 0 01-3 3z">
+                </path>
+            </svg>
+        </div>
+
+        <div class="status-text" id="status-text">Ready</div>
+
+        <div id="chat-history">
+            <!-- Messages render here -->
+        </div>
+
+        <div class="controls">
+            <button id="action-btn">
+                <svg class="icon icon-start" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z" />
+                    <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
+                    <line x1="12" y1="19" x2="12" y2="23" />
+                    <line x1="8" y1="23" x2="16" y2="23" />
+                </svg>
+                <span id="btn-text">Start Conversation</span>
+            </button>
+        </div>
+    </div>
+
+    <audio id="remote-audio" autoplay></audio>
+
+    <script>
+        const chatHistory = document.getElementById('chat-history');
+        const actionBtn = document.getElementById('action-btn');
+        const btnText = document.getElementById('btn-text');
+        const ringUi = document.getElementById('ring-ui');
+        const statusText = document.getElementById('status-text');
+        const remoteAudio = document.getElementById('remote-audio');
+        const btnIcon = actionBtn.querySelector('.icon');
+
+        const START_ICON = `<path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/>`;
+        const STOP_ICON = `<rect x="6" y="6" width="12" height="12" rx="2" ry="2"/>`;
+
+        let pc = null;
+        let ws = null;
+        let localStream = null;
+
+        function addMessage(text, role) {
+            const container = document.createElement('div');
+            container.className = `msg-container ${role}-msg-container`;
+
+            const label = document.createElement('div');
+            label.className = `${role}-label`;
+            label.textContent = role === 'user' ? 'You' : 'AI Assistant';
+
+            const bubble = document.createElement('div');
+            bubble.className = `msg ${role}-msg`;
+            
+            // Linkify URLs (V17.0)
+            const urlRegex = /(https?:\/\/[^\s]+)/g;
+            bubble.innerHTML = text.replace(urlRegex, '<a href="$1" target="_blank">$1</a>');
+
+            container.appendChild(label);
+            container.appendChild(bubble);
+            chatHistory.appendChild(container);
+
+            // Auto scroll to latest
+            setTimeout(() => {
+                chatHistory.scrollTop = chatHistory.scrollHeight;
+            }, 50);
+        }
+
+        function setUIState(state) {
+            ringUi.className = `ring-container ${state}`;
+
+            if (state === 'idle') {
+                actionBtn.classList.remove('active-state');
+                btnText.textContent = "Start Conversation";
+                btnIcon.innerHTML = START_ICON;
+                statusText.textContent = "Ready";
+            } else if (state === 'listening') {
+                actionBtn.classList.add('active-state');
+                btnText.textContent = "Stop Conversation";
+                btnIcon.innerHTML = STOP_ICON;
+                statusText.textContent = "Listening...";
+            } else if (state === 'speaking') {
+                actionBtn.classList.add('active-state');
+                btnText.textContent = "Stop Conversation";
+                btnIcon.innerHTML = STOP_ICON;
+                statusText.textContent = "Agent Speaking";
+            }
+        }
+
+        async function start() {
+            setUIState('listening');
+            chatHistory.innerHTML = ''; // Clear prior session
+            addMessage("System connected. I'm listening...", "bot");
+
+            try {
+                pc = new RTCPeerConnection({
+                    iceServers: [{ urls: 'stun:stun.l.google.com:19302' }]
+                });
+
+                pc.onicegatheringstatechange = () => console.log("🌐 ICE Gathering State:", pc.iceGatheringState);
+                pc.onconnectionstatechange = () => console.log("📈 Connection State:", pc.connectionState);
+                pc.onsignalingstatechange = () => console.log("📡 Signaling State:", pc.signalingState);
+                pc.oniceconnectionstatechange = () => console.log("🧊 ICE Connection State:", pc.iceConnectionState);
+
+                pc.ontrack = (event) => {
+                    console.log("📥 Received remote track", event.track.kind, "streams:", event.streams.length);
+
+                    if (event.streams && event.streams[0]) {
+                        remoteAudio.srcObject = event.streams[0];
+                    } else {
+                        // Fallback: attach track directly to a new MediaStream
+                        if (!remoteAudio.srcObject) {
+                            remoteAudio.srcObject = new MediaStream();
+                        }
+                        remoteAudio.srcObject.addTrack(event.track);
+                    }
+
+                    // Explicitly play — browsers block autoplay without user gesture
+                    remoteAudio.play().then(() => {
+                        console.log("🔊 Remote audio playing!");
+                    }).catch(e => {
+                        console.warn("⚠️ Audio autoplay blocked:", e.message);
+                        // Safari/strict browsers: try on next user interaction
+                        document.addEventListener('click', () => remoteAudio.play(), { once: true });
+                    });
+                };
+
+                // Request Mic access
+                if (!window.isSecureContext) {
+                    addMessage("Security Error: WebRTC requires HTTPS or localhost.", "bot");
+                    return stop();
+                }
+
+                console.log("🎤 Requesting Mic...");
+                localStream = await navigator.mediaDevices.getUserMedia({
+                    audio: { echoCancellation: true, noiseSuppression: true }
+                });
+                console.log("✅ Mic Access Granted");
+
+                localStream.getTracks().forEach(track => {
+                    console.log("🚀 Adding Local Track:", track.label);
+                    pc.addTrack(track, localStream);
+                });
+
+                const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+                ws = new WebSocket(`${protocol}//${window.location.host}/ws`);
+
+                ws.onopen = async () => {
+                    console.log("🔌 Signaling Socket Connected");
+                    const offer = await pc.createOffer();
+                    await pc.setLocalDescription(offer);
+
+                    // 🔥 Wait for ICE gathering to complete (non-trickle)
+                    console.log("⏳ Waiting for ICE Gathering...");
+                    if (pc.iceGatheringState !== 'complete') {
+                        await new Promise((resolve) => {
+                            const checkState = () => {
+                                if (pc.iceGatheringState === 'complete') {
+                                    pc.removeEventListener('icegatheringstatechange', checkState);
+                                    resolve();
+                                }
+                            };
+                            pc.addEventListener('icegatheringstatechange', checkState);
+                        });
+                    }
+                    console.log("✅ ICE Gathering Complete. Sending Offer.");
+                    ws.send(JSON.stringify({ type: 'offer', sdp: pc.localDescription.sdp }));
+                };
+
+                ws.onmessage = async (e) => {
+                    const data = JSON.parse(e.data);
+
+                    if (data.type === 'answer') {
+                        await pc.setRemoteDescription(new RTCSessionDescription(data));
+                    }
+                    else if (data.type === 'chat') {
+                        // Re-render conversation cleanly
+                        chatHistory.innerHTML = '';
+                        let isBotThinkingOrSpeaking = false;
+
+                        data.history.forEach(pair => {
+                            if (pair[0]) addMessage(pair[0], "user");
+                            if (pair[1]) {
+                                addMessage(pair[1], "bot");
+                                if (pair[1] === "🤔 Thinking..." || pair[1].length > 0) {
+                                    isBotThinkingOrSpeaking = true;
+                                }
+                            }
+                        });
+
+                        // Dynamic Ring State Based on context
+                        if (isBotThinkingOrSpeaking) {
+                            setUIState('speaking');
+                        } else {
+                            setUIState('listening');
+                        }
+                    }
+                };
+
+                ws.onclose = () => {
+                    console.log("Socket closed by server");
+                    stop();
+                };
+
+            } catch (err) {
+                console.error(err);
+                addMessage(`Microphone Error: Please allow mic access.`, "bot");
+                stop();
+            }
+        }
+
+        function stop() {
+            if (localStream) {
+                localStream.getTracks().forEach(track => track.stop());
+            }
+            if (pc) pc.close();
+            if (ws && ws.readyState !== WebSocket.CLOSED) ws.close();
+
+            pc = null;
+            ws = null;
+            localStream = null;
+
+            setUIState('idle');
+            // addMessage("Conversation ended.", "bot"); // Optional end marker
+        }
+
+        actionBtn.onclick = () => {
+            if (!pc) {
+                start();
+            } else {
+                stop();
+            }
+        };
+
+        // Init
+        setUIState('idle');
+    </script>
+</body>
+
+</html>
