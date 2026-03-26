@@ -57,6 +57,13 @@ FILLER_PHRASES = {
     "branch_locator": "Finding the closest branches for you...",
     "apply_loan": "I can certainly help with your loan application. Let me get the requirements...",
     "online_loan_benefits": "Let me pull up the benefits of our online loan process...",
+    "balance": "One moment, let me fetch your current account balance...",
+    "transactions": "Looking up your recent transactions for you...",
+    "loan_rates": "Accessing the latest interest rates for our loan products...",
+    "loan_eligibility": "Checking your eligibility for an ICICI loan now...",
+    "stock_quote": "Fetching the latest market price for that stock...",
+    "recharge_mobile": "Ready to help with your mobile recharge. Accessing the payment gateway...",
+    "fd_info": "Getting details on our latest Fixed Deposit schemes...",
 }
 
 
