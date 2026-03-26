@@ -1094,8 +1094,8 @@ class RealtimeEngine:
                     is_speech = False
 
                 now = asyncio.get_event_loop().time()
-                # Suppress VAD barge-in during the first 1.5s of audio to avoid echo triggers
-                if now - self._tts_start_time < 1.5:
+                # VAD 2.0: Suppress barge-in only for the first 0.8s to avoid echo, then be ultra-sensitive
+                if now - self._tts_start_time < 0.8:
                     is_speech = False
 
                 if (
@@ -1106,8 +1106,9 @@ class RealtimeEngine:
                 ):
                     self._vad_barge_in_count += 1
 
-                    if self._vad_barge_in_count >= 10: # 200ms of speech for barge-in
-                        logger.info("⚡ VAD BARGE-IN TRIGGERED")
+                    # Reduced from 10 to 3 for snap-interruptions (60ms)
+                    if self._vad_barge_in_count >= 3:
+                        logger.info("⚡ VAD BARGE-IN TRIGGERED (VAD 2.0)")
                         await self.cancel_all("VAD")
                         self.bot_speaking = False
                         self._vad_barge_in_count = 0
@@ -1133,10 +1134,10 @@ class RealtimeEngine:
                 if new_partial != partial_text:
                     partial_text = new_partial
 
-                    # BARGE-IN TRIGGER (STT): If user has spoken 3+ words, stop bot
-                    # We add a 2.0s grace period and ONLY allow barge-in AFTER audio starts
+                    # BARGE-IN TRIGGER (STT): If user has spoken 2+ words, stop bot
+                    # VAD 2.0: Reduced grace period to 0.8s and word count to 2
                     now = asyncio.get_event_loop().time()
-                    if self.bot_speaking and self.tts_started and len(partial_text.split()) >= 3 and (now - self._tts_start_time > 2.0):
+                    if self.bot_speaking and self.tts_started and len(partial_text.split()) >= 2 and (now - self._tts_start_time > 0.8):
                         logger.info(f"⚡ STT PARTIAL BARGE-IN: {partial_text}")
                         await self.cancel_all("STT-Partial")
                         self.bot_speaking = False
@@ -1154,9 +1155,9 @@ class RealtimeEngine:
             final_text = stt_result.get("partial", partial_text)
             if stt_result.get("final") or stt_result.get("speech_ended"):
                 # BARGE-IN TRIGGER (Final sentence)
-                # Grace period of 2.5s: prevents STT picking up agent's own voice as barge-in
+                # VAD 2.0: Reduced final grace period to 1.0s
                 now = asyncio.get_event_loop().time()
-                if self.bot_speaking and final_text and (now - self._tts_start_time > 2.5):
+                if self.bot_speaking and final_text and (now - self._tts_start_time > 1.0):
                     logger.info(f"⚡ STT FINAL BARGE-IN: {final_text}")
                     await self.cancel_all("STT-Final")
                     self.bot_speaking = False
