@@ -2,7 +2,7 @@
 LangGraph Agent Orchestrator.
 """
 
-from typing import TypedDict, Optional
+from typing import TypedDict, List, Optional, AsyncGenerator, Union
 
 from langgraph.graph import StateGraph
 
@@ -45,6 +45,19 @@ from app.tools.bill_pay_tool import (
     recharge_prepaid_mobile
 )
 from app.core.logger import logger
+
+# Mapping of intents to natural filler phrases (Speculative Execution)
+FILLER_PHRASES = {
+    "loan_overview": "Sure, let me fetch the latest loan options for you...",
+    "icici_loan_info": "Just a moment while I look up the official ICICI loan details for you...",
+    "fd_interest": "Accessing the latest fixed deposit rates now...",
+    "account_info": "Getting your account information ready...",
+    "calculate_emi": "One second, I'll calculate those EMI details for you...",
+    "atm_locator": "Searching for the nearest ICICI ATMs...",
+    "branch_locator": "Finding the closest branches for you...",
+    "apply_loan": "I can certainly help with your loan application. Let me get the requirements...",
+    "online_loan_benefits": "Let me pull up the benefits of our online loan process...",
+}
 
 
 class AgentState(TypedDict):
@@ -257,32 +270,44 @@ def build_graph():
 agent_graph = build_graph()
 
 
-async def run_agent_stream(query: str, history: Optional[list] = None):
+async def run_agent_stream(query: str, history: Optional[list] = None) -> AsyncGenerator[Union[dict, str], None]:
     """
-    V14.3 Fix: Runs tool lookup only (no LLM in graph), then streams LLM once.
-    Previous version called LLM twice — once in graph (wasted), once for streaming.
+    V15.0 Speculative: Yields INTENT first so the UI can speak a filler,
+    then runs the tool and streams the final LLM response.
     """
-    logger.info("Running agent (streaming)")
+    logger.info("Running agent (speculative stream)")
 
-    # Only run validate + intent + tool — NOT the llm_node (which was a dead end anyway)
-    result = await agent_graph.ainvoke(
-        {
-            "query": query,
-            "intent": None,
-            "tool_result": None,
-            "response": None,
-            "history": history or [],
-        }
-    )
+    # 1. Determine Intent (Speculative step)
+    # We create a simplified state for intent identification
+    initial_state = {
+        "query": query,
+        "history": history or [],
+        "intent": None,
+    }
+    
+    # Instead of running the whole graph, we call identify_intent directly for speed
+    intent_data = identify_intent(query)
+    intent = intent_data.get("intent")
+    
+    if intent in FILLER_PHRASES:
+        yield {"type": "intent", "value": intent, "filler": FILLER_PHRASES[intent]}
+
+    # 2. Run the full graph for tool execution
+    result = await agent_graph.ainvoke({
+        "query": query,
+        "intent": intent,
+        "tool_result": None,
+        "history": history or [],
+    })
 
     tool_result = result.get("tool_result")
     if tool_result:
         prompt = f"User asked: {query}. Tool result: {tool_result}"
-        logger.info(f"🔧 Tool Result: {tool_result}")
+        logger.info(f"🔧 Tool Result: {tool_result[:100]}...")
     else:
         prompt = query
 
-    # Stream the single LLM call
+    # 3. Stream the final LLM response
     logger.info("Calling OpenAI model (streaming)")
     async for chunk in ask_llm(prompt, history=history):
         yield chunk
@@ -291,5 +316,6 @@ async def run_agent(query: str, history: Optional[list] = None) -> str:
     """Backward compatible blocking function that consumes the stream entirely."""
     res = ""
     async for chunk in run_agent_stream(query, history=history):
-        res += chunk
+        if isinstance(chunk, str):
+            res += chunk
     return res
