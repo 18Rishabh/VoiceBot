@@ -1292,7 +1292,19 @@ class RealtimeEngine:
             worker_task = asyncio.create_task(self._tts_session_worker(sentence_queue))
             self.current_tasks.append(worker_task)
 
-            async for token in run_agent_stream(text, history=self.history[:-1]):
+            async for chunk in run_agent_stream(text, history=self.history[:-1]):
+                # -------------------------
+                # SPECULATIVE FILLER (V15.0)
+                # -------------------------
+                if isinstance(chunk, dict):
+                    if chunk.get("type") == "intent":
+                        filler = chunk.get("filler")
+                        if filler:
+                            logger.info(f"📤 Speculative Filler: {filler}")
+                            await sentence_queue.put(filler)
+                    continue
+
+                token = chunk
                 full_response += token
                 self.current_bot_text = full_response
                 tts_buffer += token
