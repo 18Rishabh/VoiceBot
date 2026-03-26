@@ -8,7 +8,20 @@ from app.core.logger import logger
 
 # Initialize Gemini
 genai.configure(api_key=settings.GOOGLE_API_KEY)
-model = genai.GenerativeModel('gemini-1.5-flash')
+# Unified Model Selection with Fallback
+AVAILABLE_MODELS = ['gemini-1.5-flash', 'gemini-1.5-pro', 'gemini-1.0-pro']
+model = None
+
+for model_name in AVAILABLE_MODELS:
+    try:
+        model = genai.GenerativeModel(model_name)
+        # We don't verify here as it needs a network call, we'll try-catch in the functions
+        break
+    except Exception:
+        continue
+
+if not model:
+    logger.error("❌ Failed to initialize any Gemini model.")
 
 async def route_intent_with_gemini(query: str, history: list = None) -> dict:
     """

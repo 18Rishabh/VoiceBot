@@ -12,7 +12,7 @@ from app.llm.openai_client import ask_llm as ask_openai
 from app.llm.gemini_client import ask_gemini, route_intent_with_gemini as route_intent
 
 # --- CIRCUIT BREAKER CONFIG ---
-PRIMARY_TTFT_THRESHOLD = 2.0  # Timeout for the FIRST token from OpenAI
+PRIMARY_TTFT_THRESHOLD = 10.0  # V3.1: Increased from 2s to prioritized OpenAI as requested
 PRIMARY_PROVIDER = "openai"
 FALLBACK_PROVIDER = "gemini"
 
