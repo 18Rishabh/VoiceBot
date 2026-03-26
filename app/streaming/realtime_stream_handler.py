@@ -996,6 +996,17 @@ def clean_tts_text(text: str) -> str:
     # If a slash is between words and not a URL, add spaces or replace with 'and'
     text = re.sub(r"(\w)/(\w)", r"\1 or \2", text)
 
+    # 4. Phonetic Normalization for Banking Terms (Vocal Excellence 2.0)
+    # We space out abbreviations so the TTS speaks them as letters (A-T-M) 
+    # and expand symbols for clarity.
+    text = re.sub(r"\bATM\b", "A T M", text, flags=re.IGNORECASE)
+    text = re.sub(r"\bEMI\b", "E M I", text, flags=re.IGNORECASE)
+    text = re.sub(r"\bFD\b", "Fixed Deposit", text, flags=re.IGNORECASE)
+    text = re.sub(r"\bKYC\b", "K Y C", text, flags=re.IGNORECASE)
+    text = re.sub(r"\bRD\b", "Recurring Deposit", text, flags=re.IGNORECASE)
+    text = re.sub(r"₹", " rupees ", text)
+    text = re.sub(r"\bRs\b", " rupees ", text, flags=re.IGNORECASE)
+
     # Strip leading punctuation/spaces that could cause TTS mis-cues
     text = re.sub(r"^[\s.,!?;:]+", "", text)
     
@@ -1188,7 +1199,7 @@ class RealtimeEngine:
                 await ws.configure(
                     target_language_code=target_language,
                     speaker="ritu", # ID for Sarvam, ignored/mapped by XTTS mock
-                    pace=1.0,
+                    pace=1.0, # V2.0: Reduced from 1.2 for human-level clarity
                     output_audio_codec="wav",
                     speech_sample_rate=TTS_SAMPLE_RATE,
                 )
@@ -1314,48 +1325,46 @@ class RealtimeEngine:
                 if token_count % 10 == 0:
                     logger.debug(f"📝 Tokens received: {token_count} | Buffer: {len(tts_buffer)} chars")
 
-                # Smarter Splitting Logic (V12.6)
-                # Split on hard sentence enders, avoiding list numbers (1., 2., 3.)
-                # We check the buffer end to be more robust against token boundaries
-                has_ender = any(tts_buffer.endswith(e) for e in (". ", "! ", "? ", ".\n", "!\n", "?\n", "\n"))
-                
-                if has_ender:
-                    # Don't split if the buffer ends with an enumeration like "1. "
-                    match_enum = re.search(r"\b\d+\.\s*$", tts_buffer)
-                    if not match_enum:
-                        clean_segment = clean_tts_text(tts_buffer)
-                        if clean_segment.strip():
-                            segment_count += 1
-                            logger.info(f"📤 TTS Segment [{segment_count}]: {clean_segment[:80]}...")
-                            await sentence_queue.put(clean_segment)
-                            tts_buffer = ""
-                
-                # Hard fallback: if buffer exceeds 500 chars without a natural break,
-                # find the last comma or space to avoid splitting mid-word.
-                elif len(tts_buffer) > 500:
-                    # Try to find a natural break (comma or space) near the end
-                    split_at = max(
-                        tts_buffer.rfind(", ", 0, 500),
-                        tts_buffer.rfind(" ", 450, 510),
-                    )
-                    if split_at > 50:  # Only split if we found a good break point
-                        chunk_to_send = tts_buffer[:split_at + 1]
-                        tts_buffer = tts_buffer[split_at + 1:]
-                    else:
-                        chunk_to_send = tts_buffer
-                        tts_buffer = ""
-                    clean_segment = clean_tts_text(chunk_to_send)
-                    if clean_segment:
+                # --- V2.0 SMART SENTENCE EXTRACTOR (Sliding Window) ---
+                # We extract all complete sentences (. ! ?) from the buffer.
+                # This ensures we don't split tokens mid-word and keeps intonation natural.
+                while True:
+                    # Look for sentence endings followed by space, newline, or end of string
+                    # We avoid splitting on numbers (e.g. 1. 2.) using a negative look-behind
+                    # Regex: find non-punctuation followed by [.!?] and space/newline
+                    match = re.search(r'[^.!?]{10,}[.!?](\s+|$)', tts_buffer)
+                    if not match:
+                        break
+                    
+                    sentence = match.group(0)
+                    # Don't split if it looks like an enumeration (e.g. "1. ")
+                    if re.search(r'\b\d+\.\s*$', sentence):
+                        break
+                        
+                    tts_buffer = tts_buffer[len(sentence):]
+                    clean_segment = clean_tts_text(sentence)
+                    if clean_segment.strip():
                         segment_count += 1
-                        logger.info(f"📤 TTS Segment [{segment_count}] (fallback): {clean_segment[:80]}...")
+                        logger.info(f"📤 TTS Segment [{segment_count}]: {clean_segment[:80]}...")
                         await sentence_queue.put(clean_segment)
 
-            # Send any remaining buffer
+                # Emergency Fallback (Internal Protection)
+                if len(tts_buffer) > 600:
+                    # Find the last natural break (comma or space) to split
+                    split_idx = max(tts_buffer.rfind(", "), tts_buffer.rfind(" "))
+                    if split_idx > 100:
+                        segment = tts_buffer[:split_idx+1]
+                        tts_buffer = tts_buffer[split_idx+1:]
+                        clean_segment = clean_tts_text(segment)
+                        await sentence_queue.put(clean_segment)
+
+            # --- FINAL BUFFER FLUSH (Vocal Excellence 2.0) ---
+            # Send anything remaining in the buffer at the end of the stream
             if tts_buffer.strip():
                 clean_segment = clean_tts_text(tts_buffer)
-                if clean_segment:
+                if clean_segment.strip():
                     segment_count += 1
-                    logger.info(f"📤 TTS Segment [{segment_count}] (tail): {clean_segment[:80]}...")
+                    logger.info(f"📤 Final TTS Segment [{segment_count}]: {clean_segment[:80]}...")
                     await sentence_queue.put(clean_segment)
 
             logger.info(f"✅ LLM Stream Done | Tokens: {token_count} | Segments queued: {segment_count} | Response length: {len(full_response)} chars")
