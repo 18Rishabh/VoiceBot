@@ -37,6 +37,10 @@ class Settings(BaseSettings):
     TTS_LANGUAGE: str = "en-IN"
     DEFAULT_LANGUAGE: str = "en-IN"
 
+    # Scraping Strategy
+    SCRAPER_PROVIDER: str = "hosted"  # "hosted" (Jina) or "local" (Playwright)
+    JINA_API_KEY: Optional[str] = None
+
     class Config:
         env_file = ".env"
         env_file_encoding = "utf-8"

@@ -1,10 +1,8 @@
 from app.core.logger import logger
 import random
-import requests
-from bs4 import BeautifulSoup
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
-from playwright.async_api import async_playwright
+from app.tools.scraper_utils import get_clean_content
 
 executor = ThreadPoolExecutor(max_workers=3)
 
@@ -22,19 +20,23 @@ def _scrape_url_sync(url: str) -> str:
         return f"Scraper error: {e}"
 
 async def scrape_icici_live(url: str) -> str:
-    """Async scraper using Playwright to handle JavaScript-rendered content."""
+    """Entry point for scraping. Tries Jina (hosted) then Playwright (local)."""
+    return await get_clean_content(url, local_fallback_func=_scrape_icici_playwright)
+
+async def _scrape_icici_playwright(url: str) -> str:
+    """Async scraper using Playwright as a local emergency fallback."""
     try:
-        logger.info(f"🌐 Dynamic Scraping with Playwright: {url}")
+        from playwright.async_api import async_playwright
+        logger.info(f"🌐 Dynamic Scraping (Local Fallback): {url}")
         async with async_playwright() as p:
             browser = await p.chromium.launch(headless=True)
             page = await browser.new_page()
-            # Wait for network idle to ensure JS content is loaded
             await page.goto(url, wait_until="networkidle", timeout=20000)
             rendered_content = await page.content()
             await browser.close()
             
-            soup = BeautifulSoup(rendered_content, 'lxml')
-            # Strip noise
+            from bs4 import BeautifulSoup
+            soup = BeautifulSoup(rendered_content, 'html.parser')
             for tag in soup(['script', 'style', 'header', 'footer', 'nav', 'form']):
                 tag.decompose()
             
@@ -42,9 +44,8 @@ async def scrape_icici_live(url: str) -> str:
             lines = (line.strip() for line in clean_text.splitlines() if line.strip())
             return '\n'.join(lines)[:5000]
     except Exception as e:
-        logger.error(f"⚠️ Playwright failed, falling back to basic Requests: {e}")
-        loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(executor, _scrape_url_sync, url)
+        logger.error(f"❌ Playwright fallback failed: {e}")
+        return "Error: Could not retrieve data locally."
 
 async def check_loan_eligibility(account_id: str, loan_type: str = "personal"):
     """
