@@ -10,6 +10,39 @@ from app.core.logger import logger
 genai.configure(api_key=settings.GOOGLE_API_KEY)
 model = genai.GenerativeModel('gemini-1.5-flash')
 
+async def route_intent_with_gemini(query: str, history: list = None) -> dict:
+    """
+    Fast non-streaming call to Gemini-Flash for intent classification.
+    Returns a JSON-formatted intent and metadata.
+    """
+    try:
+        logger.info(f"♊ Gemini Routing | Query: {query}")
+        
+        ROUTING_PROMPT = (
+            "Classify the banking query into ONE of these intents: "
+            "balance, transactions, credit_limit, block_card, order_checkbook, "
+            "fd_interest, icici_fd_info, calculate_emi, online_loan_benefits, "
+            "loan_benefits, loan_overview, apply_loan, icici_loan_info, "
+            "icici_kcc_info, loan_eligibility, market_index, stock_quote, "
+            "sip_calculate, ipo_updates, atm_locator, branch_locator, "
+            "locker_info, contact_care, recharge_mobile, utility_bills, general.\n\n"
+            "Return ONLY a JSON object: {\"intent\": \"intent_name\", \"category\": \"loan/account/etc\"}"
+        )
+
+        # We use a dedicated prompt for routing
+        full_prompt = f"{ROUTING_PROMPT}\n\nUSER QUERY: {query}"
+        
+        # Non-streaming for faster structured data parsing
+        response = await model.generate_content_async(full_prompt)
+        
+        import json
+        text = response.text.replace("```json", "").replace("```", "").strip()
+        return json.loads(text)
+        
+    except Exception as e:
+        logger.error(f"Gemini routing failed: {e}")
+        return {"intent": "general", "category": "unknown"}
+
 async def ask_gemini(prompt: str, history: list = None):
     """
     Query Gemini model (Fallback).

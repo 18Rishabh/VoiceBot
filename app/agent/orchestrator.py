@@ -6,7 +6,7 @@ from typing import TypedDict, List, Optional, AsyncGenerator, Union
 
 from langgraph.graph import StateGraph
 
-from app.llm.llm_manager import ask_llm_with_fallback
+from app.llm.llm_manager import ask_llm_with_fallback, route_intent
 from app.validation.query_validator import validate_query
 from app.tools.account_tool import (
     get_account_balance,
@@ -25,7 +25,8 @@ from app.tools.loan_tool import (
     get_icici_kcc_info,
     get_all_loan_categories,
     get_icici_loan_benefits,
-    get_online_pl_advantages
+    get_online_pl_advantages,
+    universal_bank_search
 )
 from app.tools.investment_tool import (
     get_market_indices,
@@ -83,68 +84,12 @@ async def validation_node(state: AgentState):
     return state
 
 
-def identify_intent(query: str) -> dict:
-    """Synchronous helper for intent identification."""
-    # 1. High Priority Specialized Products (Checked first to avoid keyword collisions)
-    if any(word in query_lower for word in ["kisan", "kcc", "farmer"]):
-        return {"intent": "icici_kcc_info"}
-    
-    # 2. General Banking Intents
-    if "balance" in query_lower:
-        return {"intent": "balance"}
-    elif "transaction" in query_lower or "statement" in query_lower or "recent" in query_lower:
-        return {"intent": "transactions"}
-    elif "limit" in query_lower or "credit" in query_lower:
-        return {"intent": "credit_limit"}
-    elif "block" in query_lower or "stolen" in query_lower or "lost" in query_lower:
-        return {"intent": "block_card"}
-    elif "checkbook" in query_lower or "check book" in query_lower or "cheque" in query_lower:
-        return {"intent": "order_checkbook"}
-    elif "interest" in query_lower or "rate" in query_lower:
-        if "loan" in query_lower:
-            return {"intent": "loan_rates"}
-        elif any(word in query_lower for word in ["icici", "official", "latest"]):
-            return {"intent": "icici_fd_info"}
-        return {"intent": "fd_interest"}
-    elif "loan" in query_lower or "emi" in query_lower or "eligibility" in query_lower:
-        if "emi" in query_lower or "calculate" in query_lower:
-            return {"intent": "calculate_emi"}
-        elif any(word in query_lower for word in ["advantage", "benefit", "why", "best"]):
-            if "online" in query_lower:
-                return {"intent": "online_loan_benefits"}
-            return {"intent": "loan_benefits"}
-        elif any(word in query_lower for word in ["different", "types", "categories", "various"]):
-            return {"intent": "loan_overview"}
-        elif "apply" in query_lower:
-            return {"intent": "apply_loan"}
-        elif any(word in query_lower for word in ["icici", "official", "latest", "eligibility", "documentation", "fees", "charges", "government", "mudra"]):
-            return {"intent": "icici_loan_info"}
-        return {"intent": "loan_eligibility"}
-    elif any(word in query_lower for word in ["stock", "index", "nifty", "sensex", "market"]):
-        if "market" in query_lower or "index" in query_lower:
-            return {"intent": "market_index"}
-        return {"intent": "stock_quote"}
-    elif "sip" in query_lower or "investment" in query_lower:
-        return {"intent": "sip_calculate"}
-    elif "ipo" in query_lower:
-        return {"intent": "ipo_updates"}
-    elif any(word in query_lower for word in ["atm", "branch", "nearest", "location", "near me"]):
-        if "atm" in query_lower:
-            return {"intent": "atm_locator"}
-        return {"intent": "branch_locator"}
-    elif "locker" in query_lower:
-        return {"intent": "locker_info"}
-    elif any(word in query_lower for word in ["support", "care", "contact", "help desk"]):
-        return {"intent": "contact_care"}
-    elif any(word in query_lower for word in ["bill", "electricity", "water", "recharge", "prepaid", "gas"]):
-        if "recharge" in query_lower or "mobile" in query_lower:
-            return {"intent": "recharge_mobile"}
-        return {"intent": "utility_bills"}
-
-    return {"intent": "general"}
+async def identify_intent(query: str) -> dict:
+    """Async helper for semantic intent identification using LLM."""
+    return await route_intent(query)
 
 async def intent_node(state: AgentState):
-    return identify_intent(state["query"])
+    return await identify_intent(state["query"])
 
 
 async def tool_node(state: AgentState):
@@ -200,6 +145,10 @@ async def tool_node(state: AgentState):
         return {"tool_result": str(result)}
     elif intent == "online_loan_benefits":
         result = await get_online_pl_advantages()
+        return {"tool_result": str(result)}
+    elif intent == "general" or intent == "search" or intent == "unknown":
+        # New: Use universal search for any topic the LLM isn't sure about
+        result = await universal_bank_search(state["query"])
         return {"tool_result": str(result)}
         
     # --- INVESTMENT TOOLS ---
@@ -296,8 +245,8 @@ async def run_agent_stream(query: str, history: Optional[list] = None) -> AsyncG
         "intent": None,
     }
     
-    # Instead of running the whole graph, we call identify_intent directly for speed
-    intent_data = identify_intent(query)
+    # Instead of running the whole graph, we call identify_intent directly for speed (Speculative)
+    intent_data = await identify_intent(query)
     intent = intent_data.get("intent")
     
     if intent in FILLER_PHRASES:
