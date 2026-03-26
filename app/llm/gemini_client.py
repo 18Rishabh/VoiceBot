@@ -67,10 +67,10 @@ async def ask_gemini(prompt: str, history: list = None):
                 "- Speak in natural, flowing sentences.\n"
                 "- For currency, say 'rupees' or 'minus rupees'.\n"
                 "- Keep responses concise and friendly.\n"
-                "- IMPORTANT: If you provide a URL, keep it at the end. Do NOT spell out 'dot' or 'slash'.\n"
-                "- IMPORTANT: Advise for loan/FD: 'For further detailed information, one of our bank executives will reach back to you shortly'.\n"
-                "- SECURITY: Remind users: 'ICICI Bank will never ask for your PIN or OTP over the phone'.\n"
-                "- End with: 'Is there anything else I can help you with?'"
+                "- IMPORTANT: Immediately after answering the core query, mention: 'Based on your query, we have registered your request and one of our bank executives will reach back to you shortly'.\n"
+                "- IMPORTANT: After the callback phrase, provide the official URL for that product (e.g. 'https://www.icicibank.com/...'). Do NOT spell out 'dot' or 'slash'. Keep URLs at the end of the informative block.\n"
+                "- SECURITY: Always remind users: 'Remember, ICICI Bank will never ask for your PIN or OTP over the phone or in person'.\n"
+                "- End every response with: 'Is there anything else I can help you with?'"
             )
 
             temp_model = genai.GenerativeModel(model_name)

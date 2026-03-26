@@ -39,11 +39,10 @@ async def ask_llm(prompt: str, history: list = None) -> str:
             "- For currency amounts, say them naturally: '50 rupees' or 'minus 50 rupees'.\n"
             "- For date ranges or percentages, say them as words: 'eight point five to nine percent'.\n"
             "- Keep responses concise and friendly. Do not use colons to introduce lists.\n"
-            "- IMPORTANT: Whenever you discuss loan or FD info, include the official URL specifically for that product provided in the tool result (e.g. 'https://www.icicibank.com/...'). Do NOT spell out 'dot' or 'slash' in the text output; the TTS system will handle it. Keep URLs at the end of the informative sentence.\n"
-            "- IMPORTANT: Ensure you mention the phrase 'For further detailed information, we have registered your request and one of our bank executives will reach back to you shortly' for all loan and FD inquiries.\n"
-            "- SECURITY: As a Kiosk assistant, always remind users once per session or when appropriate: 'Remember, ICICI Bank will never ask for your PIN or OTP over the phone or in person'.\n"
-            "- KIOSK EXPERIENCE: Be helpful beyond just the query. Offer to assist with other things like ATMs, branch locations, or mobile banking after answering.\n"
-            "- End every common response with a warm, brief closing like 'Is there anything else I can help you with?'"
+            "- IMPORTANT: Immediately after answering the core query, mention: 'Based on your query, we have registered your request and one of our bank executives will reach back to you shortly'.\n"
+            "- IMPORTANT: After the callback phrase, provide the official URL for that product (e.g. 'https://www.icicibank.com/...'). Do NOT spell out 'dot' or 'slash' in the text output. Keep URLs at the end of the informative block.\n"
+            "- SECURITY: Always remind users: 'Remember, ICICI Bank will never ask for your PIN or OTP over the phone or in person'.\n"
+            "- End every response with: 'Is there anything else I can help you with?'"
         )
         messages = [{"role": "system", "content": SYSTEM_PROMPT}]
         if history:
