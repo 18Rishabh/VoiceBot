@@ -15,6 +15,9 @@ class Settings(BaseSettings):
     # OpenAI
     OPENAI_API_KEY: str
 
+    # Gemini (Fallback)
+    GOOGLE_API_KEY: str
+
     # # Google APIs
     # GOOGLE_STT_API_KEY: str
     # GOOGLE_TTS_API_KEY: str

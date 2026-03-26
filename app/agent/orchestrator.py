@@ -6,7 +6,7 @@ from typing import TypedDict, List, Optional, AsyncGenerator, Union
 
 from langgraph.graph import StateGraph
 
-from app.llm.openai_client import ask_llm
+from app.llm.llm_manager import ask_llm_with_fallback
 from app.validation.query_validator import validate_query
 from app.tools.account_tool import (
     get_account_balance,
@@ -308,8 +308,8 @@ async def run_agent_stream(query: str, history: Optional[list] = None) -> AsyncG
         prompt = query
 
     # 3. Stream the final LLM response
-    logger.info("Calling OpenAI model (streaming)")
-    async for chunk in ask_llm(prompt, history=history):
+    logger.info("Calling LLM with fallback strategy (streaming)")
+    async for chunk in ask_llm_with_fallback(prompt, history=history):
         yield chunk
 
 async def run_agent(query: str, history: Optional[list] = None) -> str:
