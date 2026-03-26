@@ -8,8 +8,19 @@ import time
 from typing import AsyncGenerator, Optional
 
 from app.core.logger import logger
-from app.llm.openai_client import ask_llm as ask_openai
-from app.llm.gemini_client import ask_gemini, route_intent_with_gemini as route_intent
+from app.llm.openai_client import ask_llm as ask_openai, route_intent_with_openai
+from app.llm.gemini_client import ask_gemini, route_intent_with_gemini
+
+async def route_intent(query: str, history: list = None) -> dict:
+    """
+    Semantic router prioritizing OpenAI for reliability.
+    Falls back to Gemini only on fatal OpenAI failure.
+    """
+    try:
+        return await route_intent_with_openai(query, history)
+    except Exception as e:
+        logger.warning(f"⚠️ OpenAI routing failed, trying Gemini: {e}")
+        return await route_intent_with_gemini(query, history)
 
 # --- CIRCUIT BREAKER CONFIG ---
 PRIMARY_TTFT_THRESHOLD = 10.0  # V3.1: Increased from 2s to prioritized OpenAI as requested

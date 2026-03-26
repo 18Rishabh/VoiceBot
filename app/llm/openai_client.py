@@ -72,3 +72,37 @@ async def ask_llm(prompt: str, history: list = None) -> str:
     except Exception as e:
         logger.error(f"OpenAI streaming call failed: {e}")
         raise
+
+async def route_intent_with_openai(query: str, history: list = None) -> dict:
+    """
+    Non-streaming fast call to OpenAI for intent classification.
+    """
+    try:
+        logger.info(f"🤖 OpenAI Routing | Query: {query}")
+        
+        ROUTING_PROMPT = (
+            "Classify the banking query into ONE of these intents: "
+            "balance, transactions, credit_limit, block_card, order_checkbook, "
+            "fd_interest, icici_fd_info, calculate_emi, online_loan_benefits, "
+            "loan_benefits, loan_overview, apply_loan, icici_loan_info, "
+            "icici_kcc_info, loan_eligibility, market_index, stock_quote, "
+            "sip_calculate, ipo_updates, atm_locator, branch_locator, "
+            "locker_info, contact_care, recharge_mobile, utility_bills, general.\n\n"
+            "Return ONLY a JSON object: {\"intent\": \"intent_name\", \"category\": \"loan/account/etc\"}"
+        )
+
+        response = await client.chat.completions.create(
+            model="gpt-4o-mini",
+            messages=[
+                {"role": "system", "content": ROUTING_PROMPT},
+                {"role": "user", "content": query}
+            ],
+            response_format={ "type": "json_object" }
+        )
+        
+        import json
+        return json.loads(response.choices[0].message.content)
+        
+    except Exception as e:
+        logger.error(f"OpenAI routing failed: {e}")
+        return {"intent": "general", "category": "unknown"}
