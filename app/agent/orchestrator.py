@@ -85,7 +85,11 @@ async def validation_node(state: AgentState):
 
 def identify_intent(query: str) -> dict:
     """Synchronous helper for intent identification."""
-    query_lower = query.lower()
+    # 1. High Priority Specialized Products (Checked first to avoid keyword collisions)
+    if any(word in query_lower for word in ["kisan", "kcc", "farmer"]):
+        return {"intent": "icici_kcc_info"}
+    
+    # 2. General Banking Intents
     if "balance" in query_lower:
         return {"intent": "balance"}
     elif "transaction" in query_lower or "statement" in query_lower or "recent" in query_lower:
@@ -115,8 +119,6 @@ def identify_intent(query: str) -> dict:
             return {"intent": "apply_loan"}
         elif any(word in query_lower for word in ["icici", "official", "latest", "eligibility", "documentation", "fees", "charges", "government", "mudra"]):
             return {"intent": "icici_loan_info"}
-        elif any(word in query_lower for word in ["kisan", "kcc", "farmer"]):
-            return {"intent": "icici_kcc_info"}
         return {"intent": "loan_eligibility"}
     elif any(word in query_lower for word in ["stock", "index", "nifty", "sensex", "market"]):
         if "market" in query_lower or "index" in query_lower:
