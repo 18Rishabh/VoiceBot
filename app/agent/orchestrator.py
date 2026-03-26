@@ -53,18 +53,22 @@ FILLER_PHRASES = {
     "icici_loan_info": "Just a moment while I look up the official ICICI loan details for you...",
     "fd_interest": "Accessing the latest fixed deposit rates now...",
     "account_info": "Getting your account information ready...",
-    "calculate_emi": "One second, I'll calculate those EMI details for you...",
-    "atm_locator": "Searching for the nearest ICICI ATMs...",
+    "calculate_emi": "One second, I'll calculate those E M I details for you...",
+    "atm_locator": "Searching for the nearest I C I C I A T Ms...",
     "branch_locator": "Finding the closest branches for you...",
     "apply_loan": "I can certainly help with your loan application. Let me get the requirements...",
     "online_loan_benefits": "Let me pull up the benefits of our online loan process...",
     "balance": "One moment, let me fetch your current account balance...",
     "transactions": "Looking up your recent transactions for you...",
     "loan_rates": "Accessing the latest interest rates for our loan products...",
-    "loan_eligibility": "Checking your eligibility for an ICICI loan now...",
+    "loan_eligibility": "Checking your eligibility for an I C I C I loan now...",
     "stock_quote": "Fetching the latest market price for that stock...",
     "recharge_mobile": "Ready to help with your mobile recharge. Accessing the payment gateway...",
-    "fd_info": "Getting details on our latest Fixed Deposit schemes...",
+    "icici_fd_info": "Accessing the latest official I C I C I fixed deposit rates for you...",
+    "fd_interest": "Accessing the latest official I C I C I fixed deposit rates for you...",
+    "icici_loan_info": "Just a moment while I look up the official I C I C I loan details for you...",
+    "icici_kcc_info": "Fetching the official details about the Kisan Credit Card or K C C for you...",
+    "general": "One moment, I'm reaching out to our banking portal to get that information for you...",
 }
 
 
@@ -84,7 +88,9 @@ def get_fast_speculative_intent(query: str) -> Optional[str]:
     """
     q = query.lower()
     if any(word in q for word in ["kisan", "kcc", "farmer"]): return "icici_kcc_info"
-    if "loan" in q or "emi" in q or "eligibility" in q: return "icici_loan_info"
+    if "loan" in q or "emi" in q or "eligibility" in q: 
+        if "emi" in q: return "calculate_emi"
+        return "icici_loan_info"
     if "fd" in q or "interest" in q or "rate" in q: return "icici_fd_info"
     if "balance" in q: return "balance"
     if "transaction" in q: return "transactions"
@@ -92,7 +98,7 @@ def get_fast_speculative_intent(query: str) -> Optional[str]:
     if "block" in q or "lost" in q: return "block_card"
     if "check" in q: return "order_checkbook"
     if any(word in q for word in ["bill", "recharge", "electricity"]): return "utility_bills"
-    return None
+    return "general"
 
 async def validation_node(state: AgentState):
 
