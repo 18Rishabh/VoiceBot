@@ -77,6 +77,23 @@ class AgentState(TypedDict):
     history: Optional[list]
 
 
+def get_fast_speculative_intent(query: str) -> Optional[str]:
+    """
+    Ultra-fast synchronous keyword matcher for INSTANT filler phrases.
+    This doesn't need to be perfect; the LLM will do the real routing.
+    """
+    q = query.lower()
+    if any(word in q for word in ["kisan", "kcc", "farmer"]): return "icici_kcc_info"
+    if "loan" in q or "emi" in q or "eligibility" in q: return "icici_loan_info"
+    if "fd" in q or "interest" in q or "rate" in q: return "icici_fd_info"
+    if "balance" in q: return "balance"
+    if "transaction" in q: return "transactions"
+    if "credit" in q or "limit" in q: return "credit_limit"
+    if "block" in q or "lost" in q: return "block_card"
+    if "check" in q: return "order_checkbook"
+    if any(word in q for word in ["bill", "recharge", "electricity"]): return "utility_bills"
+    return None
+
 async def validation_node(state: AgentState):
 
     validate_query(state["query"])
@@ -237,20 +254,16 @@ async def run_agent_stream(query: str, history: Optional[list] = None) -> AsyncG
     """
     logger.info("Running agent (speculative stream)")
 
-    # 1. Determine Intent (Speculative step)
-    # We create a simplified state for intent identification
-    initial_state = {
-        "query": query,
-        "history": history or [],
-        "intent": None,
-    }
-    
-    # Instead of running the whole graph, we call identify_intent directly for speed (Speculative)
+    # 1. Determine Intent (Speculative step for INSTANT filler)
+    # We use a fast keyword match first so the voice starts IMMEDIATELY
+    fast_intent = get_fast_speculative_intent(query)
+    if fast_intent in FILLER_PHRASES:
+        logger.info(f"⚡ Instant Filler Triggered | Intent: {fast_intent}")
+        yield {"type": "intent", "value": fast_intent, "filler": FILLER_PHRASES[fast_intent]}
+
+    # 2. Determine Real Intent (LLM-based for tool accuracy)
     intent_data = await identify_intent(query)
     intent = intent_data.get("intent")
-    
-    if intent in FILLER_PHRASES:
-        yield {"type": "intent", "value": intent, "filler": FILLER_PHRASES[intent]}
 
     # 2. Run the full graph for tool execution
     result = await agent_graph.ainvoke({
