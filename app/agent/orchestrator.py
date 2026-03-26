@@ -76,9 +76,8 @@ async def validation_node(state: AgentState):
     return state
 
 
-async def intent_node(state: AgentState):
-
-    query = state["query"]
+def identify_intent(query: str) -> dict:
+    """Synchronous helper for intent identification."""
     query_lower = query.lower()
     if "balance" in query_lower:
         return {"intent": "balance"}
@@ -134,6 +133,9 @@ async def intent_node(state: AgentState):
         return {"intent": "utility_bills"}
 
     return {"intent": "general"}
+
+async def intent_node(state: AgentState):
+    return identify_intent(state["query"])
 
 
 async def tool_node(state: AgentState):
