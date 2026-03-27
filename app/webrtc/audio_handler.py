@@ -39,7 +39,17 @@ class AudioTrackHandler(MediaStreamTrack):
         for f in resampled_frames:
             data = f.to_ndarray() 
             audio_data = data[0].astype(np.float32) / 32767.0
-            await self.engine.input_queue.put((16000, audio_data))
+            try:
+                self.engine.input_queue.put_nowait((16000, audio_data))
+            except asyncio.QueueFull:
+                try:
+                    self.engine.input_queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    pass
+                try:
+                    self.engine.input_queue.put_nowait((16000, audio_data))
+                except asyncio.QueueFull:
+                    logger.warning("Dropping inbound audio frame due to STT backpressure")
             
         return frame
 
@@ -59,22 +69,17 @@ class BotAudioTrack(MediaStreamTrack):
 
     def __init__(self):
         super().__init__()
-        # Reduced buffer (1.5s): prevents bloat/skipping by ensuring we don't build up a huge queue
-        self._queue = asyncio.Queue(maxsize=150)
-        self._timestamp = 0
+        # Buffer to store resampled samples until we have a full 10ms (480-sample) frame
+        self._sample_buffer = np.array([], dtype=np.int16)
         
-        # Resampler: upsamples incoming audio to 48kHz for WebRTC
-        self.resampler = av.AudioResampler(
-            format='s16',
-            layout='mono',
-            rate=self.SAMPLE_RATE
-        )
+        # Audio frame queue for WebRTC
+        self._queue = asyncio.Queue(maxsize=500)
+        self._timestamp = 0
+        self._current_sample_rate = None
+        self.resampler = None
 
     def _make_silence_frame(self):
-        """
-        Generate a 10ms silent frame at 48kHz.
-        Returned when queue is empty — keeps aiortc heartbeat alive.
-        """
+        """Generate a 10ms silent frame at 48kHz."""
         silence = np.zeros(self.FRAME_SAMPLES, dtype=np.int16)
         frame = av.AudioFrame.from_ndarray(
             silence.reshape(1, -1), format='s16', layout='mono'
@@ -87,53 +92,50 @@ class BotAudioTrack(MediaStreamTrack):
 
     async def put_audio(self, pcm_bytes: bytes, sample_rate: int = 16000):
         """
-        Receives raw s16 PCM bytes, resamples to 48kHz, and chunks into
-        proper 10ms (480-sample) frames for aiortc.
-        
-        🔥 KEY FIX: Large WAV blobs (120k samples) are split into individual
-        480-sample mini-frames. Without this, aiortc receives one 7-second blob
-        instead of continuous 10ms frames, causing no audio to play.
+        Receives raw s16 PCM bytes, resamples to 48kHz, buffers them,
+        and chunks into full 10ms (480-sample) frames for aiortc.
         """
         try:
-            audio_data = np.frombuffer(pcm_bytes, dtype=np.int16)
-            if len(audio_data) == 0:
+            incoming_data = np.frombuffer(pcm_bytes, dtype=np.int16)
+            if len(incoming_data) == 0:
                 return
             
+            # Re-initialize resampler if sample rate changes
+            if self._current_sample_rate != sample_rate or self.resampler is None:
+                self.resampler = av.AudioResampler(
+                    format='s16', layout='mono', rate=self.SAMPLE_RATE
+                )
+                self._current_sample_rate = sample_rate
+
             # Resample from input sample_rate → 48kHz
             frame = av.AudioFrame.from_ndarray(
-                audio_data.reshape(1, -1), format='s16', layout='mono'
+                incoming_data.reshape(1, -1), format='s16', layout='mono'
             )
             frame.sample_rate = sample_rate
             
-            # Defensive: ensure resampler matches input SR
             resampled_frames = self.resampler.resample(frame)
             for rf in resampled_frames:
-                resampled = rf.to_ndarray()[0]  # Shape: (num_samples,)
+                resampled = rf.to_ndarray()[0]
                 
-                # 🔥 Split into 480-sample (10ms) mini-frames
-                for i in range(0, len(resampled), self.FRAME_SAMPLES):
-                    chunk = resampled[i : i + self.FRAME_SAMPLES]
-                    
-                    # Pad last chunk to full frame size
-                    if len(chunk) < self.FRAME_SAMPLES:
-                        chunk = np.pad(chunk, (0, self.FRAME_SAMPLES - len(chunk)))
+                # Append to existing sample buffer
+                self._sample_buffer = np.concatenate((self._sample_buffer, resampled))
+                
+                # Extract full 480-sample (10ms) mini-frames
+                while len(self._sample_buffer) >= self.FRAME_SAMPLES:
+                    chunk = self._sample_buffer[:self.FRAME_SAMPLES]
+                    self._sample_buffer = self._sample_buffer[self.FRAME_SAMPLES:]
                     
                     mini_frame = av.AudioFrame.from_ndarray(
                         chunk.reshape(1, -1), format='s16', layout='mono'
                     )
                     mini_frame.sample_rate = self.SAMPLE_RATE
                     
-                    try:
-                        self._queue.put_nowait(mini_frame)
-                    except asyncio.QueueFull:
-                        # Drop the oldest frame to make room (avoid buildup)
-                        try: self._queue.get_nowait()
-                        except: pass
-                        try: self._queue.put_nowait(mini_frame)
-                        except: pass
+                    # Backpressure: wait for queue space
+                    await self._queue.put(mini_frame)
             
         except Exception as e:
             logger.error(f"BotAudioTrack put error: {type(e).__name__}: {e}")
+
     def stop(self):
         """Immediately clear the audio queue (barge-in cleanup)."""
         while not self._queue.empty():

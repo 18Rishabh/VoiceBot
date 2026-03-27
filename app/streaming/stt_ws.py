@@ -180,6 +180,7 @@ class SarvamSTTWebSocket:
         self.results_queue = asyncio.Queue()
 
         self._speech_ended = False
+        self._speech_started = False
 
     async def connect(self):
         if self.connected:
@@ -279,10 +280,11 @@ class SarvamSTTWebSocket:
                         logger.info(f"✅ FINAL: {transcript}")
 
                     if transcript:
-                        result = {
+                        result = result or {}
+                        result.update({
                             "partial": transcript,
                             "final": is_final
-                        }
+                        })
 
                 # -------------------------
                 # EVENTS
@@ -292,12 +294,15 @@ class SarvamSTTWebSocket:
 
                     if signal == "START_SPEECH":
                         self._speech_ended = False
-                        # Continue draining to catch the first transcript chunk in the same batch
+                        self._speech_started = True
+                        result = result or {}
+                        result["speech_started"] = True
                         continue
 
                     elif signal == "END_SPEECH":
                         self._speech_ended = True
-                        # Don't return yet, keep draining to catch the final transcript chunk
+                        result = result or {}
+                        result["speech_ended"] = True
                         continue
 
                 # -------------------------

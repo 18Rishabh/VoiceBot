@@ -22,6 +22,7 @@ websockets
 beautifulsoup4
 lxml
 playwright
-google-generativeai
+google-genai
 aiortc
 aioice
+httpx
