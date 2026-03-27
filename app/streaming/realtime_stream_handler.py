@@ -1076,6 +1076,8 @@ class RealtimeEngine:
         self.current_utterance_id = 0
         self._turn_open = False
         self._final_dispatched = False
+        self._tts_segment_counter = 0
+        self._segment_playback_events = {}
 
         # --- AUDIO CACHE (Sub-50ms static playback) ---
         self.audio_cache = {}
@@ -1098,6 +1100,38 @@ class RealtimeEngine:
                     logger.info(f"💾 Cached Audio Loaded: {name} ({len(self.audio_cache[name])} bytes)")
                 except Exception as e:
                     logger.error(f"⚠️ Failed to load audio cache {f}: {e}")
+
+    def _new_segment(self, label: str, *, text: str | None = None, cache_key: str | None = None):
+        self._tts_segment_counter += 1
+        segment_id = self._tts_segment_counter
+        event = asyncio.Event()
+        self._segment_playback_events[segment_id] = event
+        item = {
+            "type": "tts_segment",
+            "segment_id": segment_id,
+            "label": label,
+        }
+        if text is not None:
+            item["text"] = text
+        if cache_key is not None:
+            item["cache_key"] = cache_key
+        return item, segment_id, event
+
+    async def mark_segment_played(self, segment_id: int, label: str | None = None):
+        event = self._segment_playback_events.pop(segment_id, None)
+        if event:
+            logger.info(f"TTS Segment Playback Complete | id={segment_id} | label={label}")
+            event.set()
+
+    async def _wait_for_segment_playback(self, segment_id: int, timeout: float = 5.0):
+        event = self._segment_playback_events.get(segment_id)
+        if not event:
+            return
+        try:
+            await asyncio.wait_for(event.wait(), timeout=timeout)
+        except asyncio.TimeoutError:
+            logger.warning(f"TTS Segment Playback Wait Timed Out | id={segment_id}")
+            self._segment_playback_events.pop(segment_id, None)
 
     async def start(self):
         async with self.lock:
@@ -1291,11 +1325,15 @@ class RealtimeEngine:
 
                     while self.is_running:
                         item = await self.master_tts_queue.get()
-                        if item is None: break 
+                        if item is None:
+                            break
                         
                         # 🎯 V18.7: Handle Cached Audio (Sub-50ms)
-                        if isinstance(item, dict) and "cache_key" in item:
+                        if isinstance(item, dict) and item.get("type") == "tts_segment" and "cache_key" in item:
                             key = item["cache_key"]
+                            segment_id = item["segment_id"]
+                            label = item.get("label", key)
+                            logger.info(f"TTS Segment Queued | id={segment_id} | label={label}")
                             audio_chunk = self.audio_cache.get(key)
                             if audio_chunk:
                                 logger.info(f"🚀 PLAYING CACHED AUDIO: {key}")
@@ -1304,7 +1342,14 @@ class RealtimeEngine:
                                 self._tts_start_time = now
                                 self._last_bot_speak_time = now
                                 self.tts_started = True; self._playing_audio = True
+                                logger.info(f"TTS Segment First Audio | id={segment_id} | label={label} | cached=true")
                                 await self.safe_put((TTS_SAMPLE_RATE, audio_chunk))
+                                logger.info(f"TTS Segment Final Audio | id={segment_id} | label={label} | cached=true")
+                                await self.safe_put({
+                                    "type": "segment_end",
+                                    "segment_id": segment_id,
+                                    "label": label,
+                                })
                             continue
                         
                         # Handle language change signal
@@ -1317,8 +1362,16 @@ class RealtimeEngine:
                             continue
 
                         # Execute TTS for the segment
-                        text = item
+                        if isinstance(item, dict) and item.get("type") == "tts_segment":
+                            text = item.get("text", "")
+                            segment_id = item["segment_id"]
+                            label = item.get("label", f"segment-{segment_id}")
+                        else:
+                            text = item
+                            segment_id = None
+                            label = "legacy"
                         logger.info(f"🎙️ TTS Request | Segment: {text[:60]}...")
+                        logger.info(f"TTS Segment Queued | id={segment_id} | label={label} | text={text[:60]}...")
                         self.tts_started = False
                         
                         await ws.convert(text)
@@ -1327,6 +1380,7 @@ class RealtimeEngine:
                         t0 = asyncio.get_event_loop().time()
                         leftover = b""
                         segment_voiced = False
+                        first_audio_logged = False
                         
                         async for message in ws:
                             is_audio = isinstance(message, AudioOutput) or (hasattr(message, "data") and hasattr(message.data, "audio"))
@@ -1350,11 +1404,23 @@ class RealtimeEngine:
                                         self.tts_started = True; self._playing_audio = True
                                         segment_voiced = True
                                     
+                                    if segment_voiced and not first_audio_logged:
+                                        logger.info(
+                                            f"TTS Segment First Audio | id={segment_id} | label={label} | latency_ms={(asyncio.get_event_loop().time() - t0) * 1000:.0f}"
+                                        )
+                                        first_audio_logged = True
                                     await self.safe_put((TTS_SAMPLE_RATE, chunk))
 
                             elif is_event and message.data.event_type == "final":
                                 latency = (asyncio.get_event_loop().time() - t0) * 1000
                                 logger.info(f"✅ TTS Segment Done | Latency: {latency:.0f}ms")
+                                logger.info(f"TTS Segment Final Audio | id={segment_id} | label={label} | latency_ms={latency:.0f}")
+                                if segment_id is not None:
+                                    await self.safe_put({
+                                        "type": "segment_end",
+                                        "segment_id": segment_id,
+                                        "label": label,
+                                    })
                                 break
 
             except Exception as e:
@@ -1392,6 +1458,7 @@ class RealtimeEngine:
             self.bot_speaking = True
             token_count = 0; segment_count = 0
             full_response = ""; tts_buffer = ""
+            last_spoken_segment_id = None
 
             async for chunk in run_agent_stream(text, self.history[:-1]):
                 # -------------------------
@@ -1413,13 +1480,21 @@ class RealtimeEngine:
                             for key, cache_name in cache_map.items():
                                 if key in filler and cache_name in self.audio_cache:
                                     logger.info(f"⚡ CACHE HIT (Speculative): {cache_name}")
-                                    await self.master_tts_queue.put({"cache_key": cache_name})
+                                    filler_item, _, _ = self._new_segment(
+                                        cache_name,
+                                        cache_key=cache_name,
+                                    )
+                                    await self.master_tts_queue.put(filler_item)
                                     found_cache = True
                                     break
                             
                             if not found_cache:
                                 logger.info(f"📤 Speculative Filler ({query_lang}): {filler}")
-                                await self.master_tts_queue.put(filler)
+                                filler_item, _, _ = self._new_segment(
+                                    "speculative-filler",
+                                    text=filler,
+                                )
+                                await self.master_tts_queue.put(filler_item)
                     continue
 
                 token = chunk
@@ -1441,21 +1516,40 @@ class RealtimeEngine:
                     if clean_segment.strip():
                         segment_count += 1
                         logger.info(f"📤 TTS Segment [{segment_count}]: {clean_segment[:70]}...")
-                        await self.master_tts_queue.put(clean_segment)
+                        segment_item, last_spoken_segment_id, _ = self._new_segment(
+                            f"response-{segment_count}",
+                            text=clean_segment,
+                        )
+                        await self.master_tts_queue.put(segment_item)
 
             # Final Flush
             if tts_buffer.strip():
                 clean_segment = clean_tts_text(tts_buffer, preserve_punctuation=True)
                 if clean_segment.strip():
                     segment_count += 1
-                    await self.master_tts_queue.put(clean_segment)
+                    segment_item, last_spoken_segment_id, _ = self._new_segment(
+                        f"response-{segment_count}",
+                        text=clean_segment,
+                    )
+                    await self.master_tts_queue.put(segment_item)
 
             logger.info(f"✅ LLM Done | Tokens: {token_count} | Segments: {segment_count}")
 
             # 🎯 V18.7: Add closing phrases from cache for 0-latency end of turn (Drive-Thru style)
+            if last_spoken_segment_id is not None:
+                await self._wait_for_segment_playback(last_spoken_segment_id)
+
             if segment_count > 0:
-                await self.master_tts_queue.put({"cache_key": "security_disclaimer"})
-                await self.master_tts_queue.put({"cache_key": "anything_else"})
+                disclaimer_item, _, _ = self._new_segment(
+                    "security-disclaimer",
+                    cache_key="security_disclaimer",
+                )
+                anything_else_item, _, _ = self._new_segment(
+                    "anything-else",
+                    cache_key="anything_else",
+                )
+                await self.master_tts_queue.put(disclaimer_item)
+                await self.master_tts_queue.put(anything_else_item)
 
             async with self.lock:
                 if self.history and self.history[-1][1] == "🤔 Thinking...":
@@ -1516,6 +1610,9 @@ class RealtimeEngine:
         self._playing_audio = False
         self.bot_speaking = False
         self.tts_started = False
+        for event in self._segment_playback_events.values():
+            event.set()
+        self._segment_playback_events.clear()
         
         # SEND STOP SIGNAL TO WEBRTC BRIDGE
         # This clears the BotAudioTrack's internal 1.5s buffer

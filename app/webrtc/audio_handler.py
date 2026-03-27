@@ -77,6 +77,7 @@ class BotAudioTrack(MediaStreamTrack):
         self._timestamp = 0
         self._current_sample_rate = None
         self.resampler = None
+        self.on_segment_complete = None
 
     def _make_silence_frame(self):
         """Generate a 10ms silent frame at 48kHz."""
@@ -116,28 +117,40 @@ class BotAudioTrack(MediaStreamTrack):
             resampled_frames = self.resampler.resample(frame)
             for rf in resampled_frames:
                 resampled = rf.to_ndarray()[0]
-                
-                # Append to existing sample buffer
                 self._sample_buffer = np.concatenate((self._sample_buffer, resampled))
-                
-                # Extract full 480-sample (10ms) mini-frames
-                while len(self._sample_buffer) >= self.FRAME_SAMPLES:
-                    chunk = self._sample_buffer[:self.FRAME_SAMPLES]
-                    self._sample_buffer = self._sample_buffer[self.FRAME_SAMPLES:]
-                    
-                    mini_frame = av.AudioFrame.from_ndarray(
-                        chunk.reshape(1, -1), format='s16', layout='mono'
-                    )
-                    mini_frame.sample_rate = self.SAMPLE_RATE
-                    
-                    # Backpressure: wait for queue space
-                    await self._queue.put(mini_frame)
+                await self._drain_sample_buffer()
             
         except Exception as e:
             logger.error(f"BotAudioTrack put error: {type(e).__name__}: {e}")
 
+    async def _drain_sample_buffer(self):
+        while len(self._sample_buffer) >= self.FRAME_SAMPLES:
+            chunk = self._sample_buffer[:self.FRAME_SAMPLES]
+            self._sample_buffer = self._sample_buffer[self.FRAME_SAMPLES:]
+
+            mini_frame = av.AudioFrame.from_ndarray(
+                chunk.reshape(1, -1), format='s16', layout='mono'
+            )
+            mini_frame.sample_rate = self.SAMPLE_RATE
+            await self._queue.put(mini_frame)
+
+    async def mark_segment_end(self, segment_id: int, label: str | None = None):
+        if len(self._sample_buffer) > 0:
+            pad = self.FRAME_SAMPLES - len(self._sample_buffer)
+            if pad > 0:
+                self._sample_buffer = np.pad(self._sample_buffer, (0, pad))
+            await self._drain_sample_buffer()
+
+        await self._queue.put({
+            "type": "segment_end",
+            "segment_id": segment_id,
+            "label": label,
+        })
+        logger.info(f"TTS Segment Playback Marker Queued | id={segment_id} | label={label}")
+
     def stop(self):
         """Immediately clear the audio queue (barge-in cleanup)."""
+        self._sample_buffer = np.array([], dtype=np.int16)
         while not self._queue.empty():
             try:
                 self._queue.get_nowait()
@@ -149,10 +162,23 @@ class BotAudioTrack(MediaStreamTrack):
         Returns the next 10ms audio frame.
         Returns silence if queue is empty — keeps aiortc connection alive.
         """
-        try:
-            frame = await asyncio.wait_for(self._queue.get(), timeout=0.1)
-        except asyncio.TimeoutError:
-            return self._make_silence_frame()
+        while True:
+            try:
+                frame = await asyncio.wait_for(self._queue.get(), timeout=0.1)
+            except asyncio.TimeoutError:
+                return self._make_silence_frame()
+
+            if isinstance(frame, dict) and frame.get("type") == "segment_end":
+                segment_id = frame.get("segment_id")
+                label = frame.get("label")
+                logger.info(f"TTS Segment Played | id={segment_id} | label={label}")
+                if self.on_segment_complete:
+                    maybe_awaitable = self.on_segment_complete(segment_id, label)
+                    if asyncio.iscoroutine(maybe_awaitable):
+                        await maybe_awaitable
+                continue
+
+            break
         
         # Set WebRTC timing
         frame.pts = self._timestamp
