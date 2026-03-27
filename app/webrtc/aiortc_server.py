@@ -90,6 +90,8 @@ async def signaling(websocket: WebSocket):
     
     engine = RealtimeEngine()
     bot_track = BotAudioTrack()
+    engine.audio_track = bot_track
+    bot_track.on_segment_complete = engine.mark_segment_played
     
     logger.info(f"🆕 Silicon Session Started | PeerConnections: {len(pcs)}")
 
@@ -225,6 +227,11 @@ async def signaling(websocket: WebSocket):
                             elif isinstance(item, dict): # Push-based event
                                 if item.get("type") == "stop":
                                     bot_track.stop()
+                                elif item.get("type") == "segment_end":
+                                    await bot_track.mark_segment_end(
+                                        item["segment_id"],
+                                        item.get("label")
+                                    )
                                 else:
                                     await websocket.send_text(json.dumps(item))
                                     logger.debug("💬 Chat history pushed to UI")

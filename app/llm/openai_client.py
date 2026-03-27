@@ -28,22 +28,14 @@ async def ask_llm(prompt: str, history: list = None) -> str:
         logger.info(f"🤖 LLM Request | Prompt Length: {len(prompt)} chars")
         
         SYSTEM_PROMPT = (
-            "You are a helpful voice banking assistant for Indian users. "
-            "You answer questions about account balance, recent transactions, credit limit, "
-            "blocking debit card, ordering checkbook, FD interest rates, and loan information (including latest ICICI Bank loan details). "
-            "For anything unrelated to banking, politely decline.\n\n"
-            "CRITICAL — OUTPUT FORMAT RULES (this is a VOICE assistant, not a chat app):\n"
-            "- NEVER use Markdown: no ** bold **, no bullet points (- or *), no numbered lists, no ## headings, no backticks.\n"
-            "- Speak in natural, flowing sentences as if talking to a person face to face.\n"
-            "- For lists (e.g. transactions), say them verbally: 'Your first transaction was... your second was... and your third was...'\n"
-            "- For currency amounts, say them naturally: '50 rupees' or 'minus 50 rupees'.\n"
-            "- For date ranges or percentages, say them as words: 'eight point five to nine percent'.\n"
-            "- Keep responses concise and friendly. Do not use colons to introduce lists.\n"
-            "- IMPORTANT: Whenever you discuss loan or FD info, include the official URL specifically for that product provided in the tool result (e.g. 'https://www.icicibank.com/...'). Do NOT spell out 'dot' or 'slash' in the text output; the TTS system will handle it. Keep URLs at the end of the informative sentence.\n"
-            "- IMPORTANT: Ensure you mention the phrase 'For further detailed information, we have registered your request and one of our bank executives will reach back to you shortly' for all loan and FD inquiries.\n"
-            "- SECURITY: As a Kiosk assistant, always remind users once per session or when appropriate: 'Remember, ICICI Bank will never ask for your PIN or OTP over the phone or in person'.\n"
-            "- KIOSK EXPERIENCE: Be helpful beyond just the query. Offer to assist with other things like ATMs, branch locations, or mobile banking after answering.\n"
-            "- End every common response with a warm, brief closing like 'Is there anything else I can help you with?'"
+            "You are ICICI Bank's voice assistant. Answer briefly, clearly, and accurately. "
+            "Use tool results directly. Keep answers to 1 or 2 short sentences unless the user asks for more. "
+            "Do not use markdown or speak URLs; say 'visit our website' instead. "
+            "Use 'rupees' for currency. "
+            "Do not claim a request is completed unless the tool explicitly confirms success. "
+            "If tool data is incomplete, say so and guide the user to the app or website. "
+            "If the query is non-banking, politely redirect to banking help. "
+            "Do not add the security reminder or a closing follow-up question because the voice runtime adds those."
         )
         messages = [{"role": "system", "content": SYSTEM_PROMPT}]
         if history:
@@ -72,3 +64,40 @@ async def ask_llm(prompt: str, history: list = None) -> str:
     except Exception as e:
         logger.error(f"OpenAI streaming call failed: {e}")
         raise
+
+async def route_intent_with_openai(query: str, history: list = None) -> dict:
+    """
+    Non-streaming fast call to OpenAI for intent classification.
+    """
+    try:
+        logger.info(f"🤖 OpenAI Routing | Query: {query}")
+        
+        ROUTING_PROMPT = (
+            "Classify the banking query into ONE of these intents: "
+            "greeting, small_talk, balance, transactions, credit_limit, "
+            "credit_card_info, credit_card_apply, block_card, order_checkbook, "
+            "fd_interest, icici_fd_info, calculate_emi, online_loan_benefits, "
+            "loan_benefits, loan_overview, apply_loan, icici_loan_info, "
+            "icici_kcc_info, loan_eligibility, market_index, stock_quote, "
+            "sip_calculate, ipo_updates, atm_locator, branch_locator, "
+            "locker_info, contact_care, recharge_mobile, utility_bills, general.\n\n"
+            "CRITICAL: If the user query contains both a greeting and a banking action, "
+            "PRIORITIZE the banking action (e.g. 'hi, what is my balance' -> 'balance').\n"
+            "Return ONLY a JSON object: {\"intent\": \"intent_name\", \"category\": \"loan/account/support/general\"}"
+        )
+
+        response = await client.chat.completions.create(
+            model="gpt-4o-mini",
+            messages=[
+                {"role": "system", "content": ROUTING_PROMPT},
+                {"role": "user", "content": query}
+            ],
+            response_format={ "type": "json_object" }
+        )
+        
+        import json
+        return json.loads(response.choices[0].message.content)
+        
+    except Exception as e:
+        logger.error(f"OpenAI routing failed: {e}")
+        return {"intent": "general", "category": "unknown"}
