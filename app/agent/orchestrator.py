@@ -6,7 +6,7 @@ from typing import TypedDict, List, Optional, AsyncGenerator, Union
 
 from langgraph.graph import StateGraph
 
-from app.llm.llm_manager import ask_llm_with_fallback
+from app.llm.llm_manager import ask_llm_with_fallback, route_intent
 from app.validation.query_validator import validate_query
 from app.tools.account_tool import (
     get_account_balance,
@@ -25,7 +25,8 @@ from app.tools.loan_tool import (
     get_icici_kcc_info,
     get_all_loan_categories,
     get_icici_loan_benefits,
-    get_online_pl_advantages
+    get_online_pl_advantages,
+    universal_bank_search
 )
 from app.tools.investment_tool import (
     get_market_indices,
@@ -48,15 +49,28 @@ from app.core.logger import logger
 
 # Mapping of intents to natural filler phrases (Speculative Execution)
 FILLER_PHRASES = {
-    "loan_overview": "Sure, let me fetch the latest loan options for you...",
-    "icici_loan_info": "Just a moment while I look up the official ICICI loan details for you...",
-    "fd_interest": "Accessing the latest fixed deposit rates now...",
-    "account_info": "Getting your account information ready...",
-    "calculate_emi": "One second, I'll calculate those EMI details for you...",
-    "atm_locator": "Searching for the nearest ICICI ATMs...",
-    "branch_locator": "Finding the closest branches for you...",
-    "apply_loan": "I can certainly help with your loan application. Let me get the requirements...",
-    "online_loan_benefits": "Let me pull up the benefits of our online loan process...",
+    "greeting": "Hello! I am your ICICI Bank assistant. How can I help you today?",
+    "small_talk": "I am a professional banking assistant here to help with your ICICI Bank needs.",
+    "loan_overview": "Give me a moment, I am just fetching.",
+    "icici_loan_info": "Give me a moment, I am just fetching.",
+    "fd_interest": "Give me a moment, I am just fetching.",
+    "account_info": "Give me a moment, I am just fetching.",
+    "calculate_emi": "Give me a moment, I am just fetching.",
+    "atm_locator": "Give me a moment, I am just fetching.",
+    "branch_locator": "Give me a moment, I am just fetching.",
+    "apply_loan": "Give me a moment, I am just fetching.",
+    "online_loan_benefits": "Give me a moment, I am just fetching.",
+    "balance": "Give me a moment, I am just fetching.",
+    "transactions": "Give me a moment, I am just fetching.",
+    "loan_rates": "Give me a moment, I am just fetching.",
+    "loan_eligibility": "Give me a moment, I am just fetching.",
+    "stock_quote": "Give me a moment, I am just fetching.",
+    "recharge_mobile": "Give me a moment, I am just fetching.",
+    "icici_fd_info": "Give me a moment, I am just fetching.",
+    "icici_kcc_info": "Give me a moment, I am just fetching.",
+    "credit_card_info": "Let me look up our ICICI card options for you.",
+    "credit_card_apply": "I can help with that. Let me find the application details.",
+    "general": "Give me a moment, I am just fetching.",
 }
 
 
@@ -69,6 +83,88 @@ class AgentState(TypedDict):
     history: Optional[list]
 
 
+DIRECT_RESPONSE_INTENTS = {
+    "balance",
+    "credit_limit",
+    "block_card",
+    "order_checkbook",
+    "calculate_emi",
+    "branch_locator",
+    "atm_locator",
+    "contact_care",
+    "recharge_mobile",
+    "utility_bills",
+}
+
+
+def get_fast_speculative_intent(query: str) -> Optional[str]:
+    """
+    V16.0 Combined Query Router (Rule-based Layer)
+    Returns a specific intent for common patterns instantly, skipping LLM costs.
+    """
+    q = query.lower().strip()
+    
+    # 1. GREETINGS & SMALL TALK (Rules)
+    greetings = ["hi", "hello", "hey", "good morning", "good afternoon", "good evening", "namaste", "how are you"]
+    if any(q.startswith(g) or q == g for g in greetings):
+        return "greeting"
+
+    identity = ["who are you", "what is your name", "what can you do", "help me", "your purpose"]
+    if any(i in q for i in identity):
+        return "small_talk"
+
+    # 2. CLEAR BANKING KEYWORDS (Rules)
+    if any(word in q for word in ["kisan", "kcc", "farmer"]): 
+        return "icici_kcc_info"
+    
+    if "balance" in q: return "balance"
+    if "transaction" in q or "statement" in q: return "transactions"
+    
+    # NEW: Specific Credit Card vs Limit
+    if "credit" in q:
+        if any(w in q for w in ["limit", "available", "how much", "status"]):
+            return "credit_limit"
+        if any(w in q for w in ["apply", "get", "application", "steps"]):
+            return "credit_card_apply"
+        return "credit_card_info"
+        
+    if "card" in q:
+        if any(w in q for w in ["apply", "get", "application", "steps"]):
+            return "credit_card_apply"
+        return "credit_card_info"
+
+    if "block" in q or "lost" in q or "stolen" in q: return "block_card"
+    if "check" in q or "cheque" in q: return "order_checkbook"
+    if any(word in q for word in ["bill", "recharge", "electricity"]): return "utility_bills"
+    
+    # 3. LOAN & FD (Rules)
+    if "loan" in q or "emi" in q or "eligibility" in q: 
+        if "emi" in q: return "calculate_emi"
+        return "icici_loan_info"
+    if "fd" in q or "interest" in q or "rate" in q: return "icici_fd_info"
+    
+    # 🎯 V18.7: BANKING KEYWORDS (Sub-100ms Latency) - Drive-Thru Style
+    # Allows bypassing LLM for common path interactions
+    banking_rules = [
+        (r"\b(balance|money|funds|how much)\b", "balance"),
+        (r"\b(transactions|statement|history|recent)\b", "transactions"),
+        (r"\b(credit card|apply for card|need a card)\b", "credit_card_apply"),
+        (r"\b(block|lost|stolen)\b", "block_card"),
+        (r"\b(kisan|kcc|agriculture loan|farmer)\b", "icici_kcc_info"),
+        (r"\b(home loan|house loan)\b", "icici_loan_info"),
+        (r"\b(personal loan|instant loan)\b", "online_loan_benefits"),
+        (r"\b(fd|fixed deposit|interest rate)\b", "icici_fd_info"),
+        (r"\b(branch|location|where is)\b", "branch_locator"),
+        (r"\b(atm|cash machine)\b", "atm_locator"),
+        (r"\b(call|contact|customer care|help)\b", "contact_care")
+    ]
+    import re
+    for pattern, intent in banking_rules:
+        if re.search(pattern, q):
+            return intent
+
+    return None # Hand over to LLM for semantic routing
+
 async def validation_node(state: AgentState):
 
     validate_query(state["query"])
@@ -76,64 +172,22 @@ async def validation_node(state: AgentState):
     return state
 
 
+async def identify_intent(query: str) -> dict:
+    """
+    V16.0 Intelligent Semantic Router
+    Combines rule-based speed with LLM-based depth.
+    """
+    # Try Rules first
+    rule_intent = get_fast_speculative_intent(query)
+    if rule_intent:
+        logger.info(f"⚡ Rule-based Router Match: {rule_intent}")
+        return {"intent": rule_intent, "category": "general" if rule_intent in ["greeting", "small_talk"] else "banking"}
+
+    # Fallback to LLM for complex semantic queries
+    return await route_intent(query)
+
 async def intent_node(state: AgentState):
-
-    query = state["query"]
-    query_lower = query.lower()
-    if "balance" in query_lower:
-        return {"intent": "balance"}
-    elif "transaction" in query_lower or "statement" in query_lower or "recent" in query_lower:
-        return {"intent": "transactions"}
-    elif "limit" in query_lower or "credit" in query_lower:
-        return {"intent": "credit_limit"}
-    elif "block" in query_lower or "stolen" in query_lower or "lost" in query_lower:
-        return {"intent": "block_card"}
-    elif "checkbook" in query_lower or "check book" in query_lower or "cheque" in query_lower:
-        return {"intent": "order_checkbook"}
-    elif "interest" in query_lower or "rate" in query_lower:
-        if "loan" in query_lower:
-            return {"intent": "loan_rates"}
-        elif any(word in query_lower for word in ["icici", "official", "latest"]):
-            return {"intent": "icici_fd_info"}
-        return {"intent": "fd_interest"}
-    elif "loan" in query_lower or "emi" in query_lower or "eligibility" in query_lower:
-        if "emi" in query_lower or "calculate" in query_lower:
-            return {"intent": "calculate_emi"}
-        elif any(word in query_lower for word in ["advantage", "benefit", "why", "best"]):
-            if "online" in query_lower:
-                return {"intent": "online_loan_benefits"}
-            return {"intent": "loan_benefits"}
-        elif any(word in query_lower for word in ["different", "types", "categories", "various"]):
-            return {"intent": "loan_overview"}
-        elif "apply" in query_lower:
-            return {"intent": "apply_loan"}
-        elif any(word in query_lower for word in ["icici", "official", "latest", "eligibility", "documentation", "fees", "charges", "government", "mudra"]):
-            return {"intent": "icici_loan_info"}
-        elif any(word in query_lower for word in ["kisan", "kcc", "farmer"]):
-            return {"intent": "icici_kcc_info"}
-        return {"intent": "loan_eligibility"}
-    elif any(word in query_lower for word in ["stock", "index", "nifty", "sensex", "market"]):
-        if "market" in query_lower or "index" in query_lower:
-            return {"intent": "market_index"}
-        return {"intent": "stock_quote"}
-    elif "sip" in query_lower or "investment" in query_lower:
-        return {"intent": "sip_calculate"}
-    elif "ipo" in query_lower:
-        return {"intent": "ipo_updates"}
-    elif any(word in query_lower for word in ["atm", "branch", "nearest", "location", "near me"]):
-        if "atm" in query_lower:
-            return {"intent": "atm_locator"}
-        return {"intent": "branch_locator"}
-    elif "locker" in query_lower:
-        return {"intent": "locker_info"}
-    elif any(word in query_lower for word in ["support", "care", "contact", "help desk"]):
-        return {"intent": "contact_care"}
-    elif any(word in query_lower for word in ["bill", "electricity", "water", "recharge", "prepaid", "gas"]):
-        if "recharge" in query_lower or "mobile" in query_lower:
-            return {"intent": "recharge_mobile"}
-        return {"intent": "utility_bills"}
-
-    return {"intent": "general"}
+    return await identify_intent(state["query"])
 
 
 async def tool_node(state: AgentState):
@@ -142,9 +196,14 @@ async def tool_node(state: AgentState):
     
     logger.info(f"🛠️ Tool Calling | Intent: {intent}")
     
+    def truncate_result(res: str, max_len: int = 2000) -> str:
+        """Helper to keep context manageable for real-time voice."""
+        if len(res) <= max_len: return res
+        return res[:max_len] + "... [Result Truncated for Latency]"
+    
     if intent == "balance":
         result = await get_account_balance("12345")
-        return {"tool_result": result["balance"]}
+        return {"tool_result": str(result["balance"])}
     elif intent == "transactions":
         result = await get_recent_transactions("12345")
         return {"tool_result": str(result["transactions"])}
@@ -159,7 +218,11 @@ async def tool_node(state: AgentState):
         return {"tool_result": result["message"]}
     elif intent == "fd_interest" or intent == "icici_fd_info":
         result = await get_fd_interest_rate()
-        return {"tool_result": str(result)}
+        return {"tool_result": truncate_result(str(result))}
+    elif intent == "credit_card_info" or intent == "credit_card_apply":
+        # Routes to Universal Search for live ICICI card details
+        result = await universal_bank_search(state["query"])
+        return {"tool_result": truncate_result(str(result))}
     
     # --- LOAN TOOLS ---
     elif intent == "loan_eligibility":
@@ -177,19 +240,23 @@ async def tool_node(state: AgentState):
         return {"tool_result": result["message"]}
     elif intent == "icici_loan_info":
         result = await get_icici_loan_info()
-        return {"tool_result": str(result)}
+        return {"tool_result": truncate_result(str(result))}
     elif intent == "icici_kcc_info":
         result = await get_icici_kcc_info()
-        return {"tool_result": str(result)}
+        return {"tool_result": truncate_result(str(result))}
     elif intent == "loan_overview":
         result = await get_all_loan_categories()
-        return {"tool_result": str(result)}
+        return {"tool_result": truncate_result(str(result))}
     elif intent == "loan_benefits":
         result = await get_icici_loan_benefits()
-        return {"tool_result": str(result)}
+        return {"tool_result": truncate_result(str(result))}
     elif intent == "online_loan_benefits":
         result = await get_online_pl_advantages()
-        return {"tool_result": str(result)}
+        return {"tool_result": truncate_result(str(result))}
+    elif intent == "general" or intent == "search" or intent == "unknown":
+        # New: Use universal search for any topic the LLM isn't sure about
+        result = await universal_bank_search(state["query"])
+        return {"tool_result": truncate_result(str(result))}
         
     # --- INVESTMENT TOOLS ---
     elif intent == "market_index":
@@ -249,6 +316,16 @@ async def llm_node(state: AgentState):
     return {"response": response}
 
 
+def get_direct_tool_response(intent: Optional[str], tool_result: Optional[str]) -> Optional[str]:
+    """
+    Skip the final LLM hop for deterministic tool outputs that are already
+    short enough to speak directly.
+    """
+    if intent in DIRECT_RESPONSE_INTENTS and tool_result:
+        return str(tool_result)
+    return None
+
+
 def build_graph():
 
     graph = StateGraph(AgentState)
@@ -277,20 +354,16 @@ async def run_agent_stream(query: str, history: Optional[list] = None) -> AsyncG
     """
     logger.info("Running agent (speculative stream)")
 
-    # 1. Determine Intent (Speculative step)
-    # We create a simplified state for intent identification
-    initial_state = {
-        "query": query,
-        "history": history or [],
-        "intent": None,
-    }
-    
-    # Instead of running the whole graph, we call identify_intent directly for speed
-    intent_data = identify_intent(query)
+    # 1. Determine Intent (Speculative step for INSTANT filler)
+    # We use a fast keyword match first so the voice starts IMMEDIATELY
+    fast_intent = get_fast_speculative_intent(query)
+    if fast_intent in FILLER_PHRASES:
+        logger.info(f"⚡ Instant Filler Triggered | Intent: {fast_intent}")
+        yield {"type": "intent", "value": fast_intent, "filler": FILLER_PHRASES[fast_intent]}
+
+    # 2. Determine Real Intent (LLM-based for tool accuracy)
+    intent_data = await identify_intent(query)
     intent = intent_data.get("intent")
-    
-    if intent in FILLER_PHRASES:
-        yield {"type": "intent", "value": intent, "filler": FILLER_PHRASES[intent]}
 
     # 2. Run the full graph for tool execution
     result = await agent_graph.ainvoke({
@@ -300,10 +373,16 @@ async def run_agent_stream(query: str, history: Optional[list] = None) -> AsyncG
         "history": history or [],
     })
 
-    tool_result = result.get("tool_result")
+    tool_result = result.get("tool_result") if result else None
+    direct_response = get_direct_tool_response(intent, tool_result)
+    if direct_response:
+        logger.info(f"⚡ Direct tool response used | Intent: {intent}")
+        yield direct_response
+        return
+
     if tool_result:
         prompt = f"User asked: {query}. Tool result: {tool_result}"
-        logger.info(f"🔧 Tool Result: {tool_result[:100]}...")
+        logger.info(f"🔧 Tool Result: {str(tool_result)[:100]}...")
     else:
         prompt = query
 

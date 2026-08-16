@@ -954,7 +954,7 @@ from app.agent.orchestrator import run_agent_stream
 from app.core.config import settings
 
 
-def clean_tts_text(text: str) -> str:
+def clean_tts_text(text: str, preserve_punctuation: bool = False) -> str:
     """
     Minimal Markdown stripper for bulbul:v3.
     
@@ -975,37 +975,71 @@ def clean_tts_text(text: str) -> str:
     # Strip leading bullet/dash markers (- item or * item at line start)
     text = re.sub(r"^[-*]\s+", "", text, flags=re.MULTILINE)
     
-    # --- VOICE-SPECIFIC PUNCTUATION HANDLING (V18.1) ---
+    # --- VOICE-SPECIFIC PUNCTUATION HANDLING (V18.2) ---
     
-    # 1. URL Expansion for Speech (e.g. 'domain.com/path' -> 'domain dot com slash path')
-    # This ensures the TTS reads the link naturally without rushing or skipping.
-    def url_to_speech(match):
-        u = match.group(0)
-        # Remove protocol for cleaner speech
-        u = re.sub(r"https?:\/\/(www\.)?", "", u)
-        u = u.replace(".", " dot ").replace("/", " slash ")
-        return u
-    
-    url_pattern = r"https?:\/\/[^\s]+"
-    text = re.sub(url_pattern, url_to_speech, text)
-
-    # 2. Comma Spacing (Ensure a micro-pause after every comma)
-    text = re.sub(r",([^\s])", r", \1", text)
+    # 2. Comma Spacing (Ensure a micro-pause after literal commas, but NOT in numbers)
+    text = re.sub(r",([^\s\d])", r", \1", text)
 
     # 3. Slash Handling for normal text (e.g. 'Credit/Debit' -> 'Credit or Debit')
-    # If a slash is between words and not a URL, add spaces or replace with 'and'
-    text = re.sub(r"(\w)/(\w)", r"\1 or \2", text)
+    # Use a specific regex that only targets slashes between words (no URLs)
+    text = re.sub(r"\b(\w+)/(\w+)\b", r"\1 or \2", text)
 
-    # Strip leading punctuation/spaces that could cause TTS mis-cues
-    text = re.sub(r"^[\s.,!?;:]+", "", text)
+    # 4. Phonetic Normalization for Banking Terms (Vocal Excellence 2.0)
+    text = re.sub(r"\bATM\b", "A T M", text, flags=re.IGNORECASE)
+    text = re.sub(r"\bEMI\b", "E M I", text, flags=re.IGNORECASE)
+    text = re.sub(r"\bFD\b", "Fixed Deposit", text, flags=re.IGNORECASE)
+    text = re.sub(r"\bKYC\b", "K Y C", text, flags=re.IGNORECASE)
+    text = re.sub(r"\bRD\b", "Recurring Deposit", text, flags=re.IGNORECASE)
+    text = re.sub(r"₹", " rupees ", text)
+    text = re.sub(r"\bRs\b", " rupees ", text, flags=re.IGNORECASE)
+
+    if not preserve_punctuation:
+        text = re.sub(r"^[\s.,!?;:]+", "", text)
     
-    # Collapse multiple spaces and newlines
     text = re.sub(r"\s+", " ", text).strip()
-    
-    # FIX duplicate chars (hallucinations like 'generaal')
-    text = re.sub(r"(.)\1{2,}", r"\1", text)
+    text = re.sub(r"([a-zA-Z])\1{2,}", r"\1", text)
     
     return text
+
+
+def _split_after_n_words(text: str, word_limit: int) -> tuple[str, str]:
+    words = text.split()
+    if len(words) <= word_limit:
+        return text.strip(), ""
+
+    segment_words = words[:word_limit]
+    remainder_words = words[word_limit:]
+    return " ".join(segment_words).strip(), " ".join(remainder_words).strip()
+
+
+def extract_tts_segment(buffer: str) -> tuple[str, str]:
+    """
+    Flush shorter, speech-friendly segments for lower TTS first-byte latency.
+    Prefer punctuation after 5-8 words, otherwise force a split around 12 words.
+    """
+    normalized = re.sub(r"\s+", " ", buffer).strip()
+    if not normalized:
+        return "", ""
+
+    words = normalized.split()
+    word_count = len(words)
+
+    sentence_match = re.search(r"^(.+?[.!?])(?:\s|$)", normalized)
+    if sentence_match and word_count >= 5:
+        segment = sentence_match.group(1).strip()
+        remainder = normalized[sentence_match.end():].strip()
+        return segment, remainder
+
+    clause_match = re.search(r"^(.+?[,;:])(?:\s|$)", normalized)
+    if clause_match and word_count >= 8:
+        segment = clause_match.group(1).strip()
+        remainder = normalized[clause_match.end():].strip()
+        return segment, remainder
+
+    if word_count >= 12:
+        return _split_after_n_words(normalized, 12)
+
+    return "", normalized
 
 
 class RealtimeEngine:
@@ -1015,7 +1049,9 @@ class RealtimeEngine:
         self.vad = webrtcvad.Vad(3) # Most aggressive (Level 3) for noise suppression
 
         self.input_queue = asyncio.Queue(maxsize=400)
-        self.audio_out_queue = asyncio.Queue(maxsize=500)
+        
+        # INCREASED QUEUE SIZE + BACKPRESSURE SUPPORT
+        self.audio_out_queue = asyncio.Queue(maxsize=1000)
 
         self.current_tasks = []
         self.bot_speaking = False
@@ -1032,6 +1068,71 @@ class RealtimeEngine:
         self._tts_start_time = 0
         self._vad_barge_in_count = 0
 
+        # 🔥 PERSISTENCE & LATENCY (V18.6)
+        self.master_tts_queue = asyncio.Queue()
+        self._processed_intent = False
+        self.current_tts_lang = "en-IN"
+        self._last_bot_speak_time = 0 # For echo suppression
+        self.current_utterance_id = 0
+        self._turn_open = False
+        self._final_dispatched = False
+        self._tts_segment_counter = 0
+        self._segment_playback_events = {}
+
+        # --- AUDIO CACHE (Sub-50ms static playback) ---
+        self.audio_cache = {}
+        self._load_audio_cache()
+
+    def _load_audio_cache(self):
+        """Loads pre-synthesized audio chunks from static directory."""
+        import os
+        cache_dir = "app/static/audio"
+        if not os.path.exists(cache_dir):
+            return
+        
+        for f in os.listdir(cache_dir):
+            if f.endswith(".raw"):
+                name = f.replace(".raw", "")
+                path = os.path.join(cache_dir, f)
+                try:
+                    with open(path, "rb") as audio_file:
+                        self.audio_cache[name] = audio_file.read()
+                    logger.info(f"💾 Cached Audio Loaded: {name} ({len(self.audio_cache[name])} bytes)")
+                except Exception as e:
+                    logger.error(f"⚠️ Failed to load audio cache {f}: {e}")
+
+    def _new_segment(self, label: str, *, text: str | None = None, cache_key: str | None = None):
+        self._tts_segment_counter += 1
+        segment_id = self._tts_segment_counter
+        event = asyncio.Event()
+        self._segment_playback_events[segment_id] = event
+        item = {
+            "type": "tts_segment",
+            "segment_id": segment_id,
+            "label": label,
+        }
+        if text is not None:
+            item["text"] = text
+        if cache_key is not None:
+            item["cache_key"] = cache_key
+        return item, segment_id, event
+
+    async def mark_segment_played(self, segment_id: int, label: str | None = None):
+        event = self._segment_playback_events.pop(segment_id, None)
+        if event:
+            logger.info(f"TTS Segment Playback Complete | id={segment_id} | label={label}")
+            event.set()
+
+    async def _wait_for_segment_playback(self, segment_id: int, timeout: float = 5.0):
+        event = self._segment_playback_events.get(segment_id)
+        if not event:
+            return
+        try:
+            await asyncio.wait_for(event.wait(), timeout=timeout)
+        except asyncio.TimeoutError:
+            logger.warning(f"TTS Segment Playback Wait Timed Out | id={segment_id}")
+            self._segment_playback_events.pop(segment_id, None)
+
     async def start(self):
         async with self.lock:
             if self.is_running:
@@ -1044,6 +1145,8 @@ class RealtimeEngine:
 
         asyncio.create_task(self.pre_warm())
         asyncio.create_task(self.listen_loop())
+        # 🔥 Start the permanent TTS session
+        asyncio.create_task(self._tts_manager_loop())
         return self
 
     async def pre_warm(self):
@@ -1061,7 +1164,6 @@ class RealtimeEngine:
 
     async def listen_loop(self):
         partial_text = ""
-        llm_started = False
 
         while self.is_running:
             chunk = await self.input_queue.get()
@@ -1078,13 +1180,13 @@ class RealtimeEngine:
                 frame = pcm_16[-frame_size:].tobytes()
 
                 try:
-                    is_speech = self.vad.is_speech(frame, sample_rate)
+                    is_speech = self.vad.is_speech(frame, sample_rate) # (VAD 2.0) Raised from 5 to 8 (160ms) for 100% kiosk noise immunity
                 except:
                     is_speech = False
 
                 now = asyncio.get_event_loop().time()
-                # Suppress VAD barge-in during the first 1.5s of audio to avoid echo triggers
-                if now - self._tts_start_time < 1.5:
+                # VAD 2.0: Suppress barge-in only for the first 1.2s to avoid echo, then be ultra-sensitive
+                if now - self._tts_start_time < 1.2:
                     is_speech = False
 
                 if (
@@ -1095,8 +1197,9 @@ class RealtimeEngine:
                 ):
                     self._vad_barge_in_count += 1
 
-                    if self._vad_barge_in_count >= 10: # 200ms of speech for barge-in
-                        logger.info("⚡ VAD BARGE-IN TRIGGERED")
+                    # (VAD 2.0) Adjusted from 5 to 8 (160ms) to ensure it's human speech, not just noise floor spike
+                    if self._vad_barge_in_count >= 8:
+                        logger.info("⚡ VAD BARGE-IN TRIGGERED (Ultra-Robust)")
                         await self.cancel_all("VAD")
                         self.bot_speaking = False
                         self._vad_barge_in_count = 0
@@ -1117,182 +1220,247 @@ class RealtimeEngine:
             # -------------------------
             # PROCESS STT RESULTS
             # -------------------------
+            if stt_result.get("speech_started"):
+                self.current_utterance_id += 1
+                self._turn_open = True
+                self._final_dispatched = False
+                partial_text = ""
+
             if stt_result.get("partial"):
                 new_partial = stt_result["partial"]
                 if new_partial != partial_text:
+                    if not self._turn_open:
+                        self.current_utterance_id += 1
+                        self._turn_open = True
+                        self._final_dispatched = False
                     partial_text = new_partial
-
-                    # BARGE-IN TRIGGER (STT): If user has spoken 3+ words, stop bot
-                    # We add a 2.0s grace period and ONLY allow barge-in AFTER audio starts
                     now = asyncio.get_event_loop().time()
-                    if self.bot_speaking and self.tts_started and len(partial_text.split()) >= 3 and (now - self._tts_start_time > 2.0):
+
+                    # 🚫 ECHO SUPPRESSION (Isolation Window)
+                    # Ignore STT if it happened within 600ms of bot starting to speak.
+                    if (now - self._last_bot_speak_time < 0.6):
+                        continue
+
+                    # BARGE-IN TRIGGER (STT): 3 words minimum for interruption
+                    if self.bot_speaking and self.tts_started and len(partial_text.split()) >= 3:
                         logger.info(f"⚡ STT PARTIAL BARGE-IN: {partial_text}")
                         await self.cancel_all("STT-Partial")
                         self.bot_speaking = False
 
-                    if len(partial_text.split()) >= 3 and not llm_started:
+                    # AGGRESSIVE TRIGGER: 2 words to start thinking (Vapi style)
+                    if False:
                         llm_started = True
+                        await self.cancel_all("Partial-Trigger")
+                        self._processed_intent = False
+                        
                         async with self.lock:
                             self.history.append([partial_text, "🤔 Thinking..."])
                             await self.push_chat_event()
 
-                        task = asyncio.create_task(self.process_llm_tts(partial_text))
+                        task = asyncio.create_task(
+                            self.process_llm_tts(partial_text, self.current_utterance_id)
+                        )
                         self.current_tasks.append(task)
                         task.add_done_callback(self._cleanup_task)
 
             final_text = stt_result.get("partial", partial_text)
             if stt_result.get("final") or stt_result.get("speech_ended"):
                 # BARGE-IN TRIGGER (Final sentence)
-                # Grace period of 2.5s: prevents STT picking up agent's own voice as barge-in
+                # VAD 2.0: Reduced final grace period to 1.2s
                 now = asyncio.get_event_loop().time()
-                if self.bot_speaking and final_text and (now - self._tts_start_time > 2.5):
+                if self.bot_speaking and final_text and (now - self._tts_start_time > 1.2):
                     logger.info(f"⚡ STT FINAL BARGE-IN: {final_text}")
                     await self.cancel_all("STT-Final")
                     self.bot_speaking = False
 
                 # If no partial was triggered yet (short sentence)
-                if final_text and not llm_started:
+                if final_text and not self._final_dispatched:
+                    if not self._turn_open:
+                        self.current_utterance_id += 1
+                        self._turn_open = True
+                    self._final_dispatched = True
+                    # 🔄 NEW: Ensure clean slate for final sentence
+                    await self.cancel_all("New-Turn-Final")
+                    self._processed_intent = False
+                    
                     async with self.lock:
                         self.history.append([final_text, "🤔 Thinking..."])
                         await self.push_chat_event()
 
-                    task = asyncio.create_task(self.process_llm_tts(final_text))
+                    task = asyncio.create_task(
+                        self.process_llm_tts(final_text, self.current_utterance_id)
+                    )
                     self.current_tasks.append(task)
                     task.add_done_callback(self._cleanup_task)
 
-                partial_text = ""
-                llm_started = False
+                if stt_result.get("speech_ended"):
+                    partial_text = ""
+                    self._turn_open = False
 
-    async def _tts_session_worker(self, sentence_queue):
-        """Worker that manages a SINGLE persistent TTS session for the whole response."""
+    async def _tts_manager_loop(self):
+        """
+        🚀 PERSISTENT TTS MANAGER (V18.5)
+        Maintains a SINGLE WebSocket session for the entire session.
+        Listens to master_tts_queue for sentences.
+        """
         from sarvamai.types import AudioOutput, EventResponse
-        # Scoped imports to satisfy all environments
-        import base64
-        import numpy as np
-        from app.core.config import settings
-
-        target_language = getattr(settings, "TTS_LANGUAGE", "en-IN")
-        model = getattr(settings, "SARVAM_TTS_MODEL", "bulbul:v3")
-        
-        TTS_SAMPLE_RATE = 24000  # Max supported rate for bulbul:v3 in streaming mode
-        is_first_sentence = True  # Pre-roll only on first sentence to avoid first-word click
-
         import traceback
-        try:
-            # Connect to the session (Unified for Sarvam / XTTS)
-            async with self.tts.session(
-                model=model,
-                send_completion_event=True,
-            ) as ws:
-                # Configure the session if needed (XTTS provides a mock-pass)
-                await ws.configure(
-                    target_language_code=target_language,
-                    speaker="ritu", # ID for Sarvam, ignored/mapped by XTTS mock
-                    pace=1.0,
-                    output_audio_codec="wav",
-                    speech_sample_rate=TTS_SAMPLE_RATE,
-                )
-                logger.info(f"🎚️ TTS Configured | Provider: sarvam | Model: {model} | Rate: {TTS_SAMPLE_RATE}Hz")
+        
+        # Initial defaults
+        model = getattr(settings, "SARVAM_TTS_MODEL", "bulbul:v3")
+        TTS_SAMPLE_RATE = 24000
 
-                while True:
-                    text = await sentence_queue.get()
-                    if text is None: break
+        while self.is_running:
+            try:
+                async with self.tts.session(model=model, send_completion_event=True) as ws:
+                    logger.info("🔗 TTS Persistent WebSocket Open")
+                    
+                    await ws.configure(
+                        target_language_code=self.current_tts_lang,
+                        speaker="ritu",
+                        pace=1.0,
+                        output_audio_codec="wav",
+                        speech_sample_rate=TTS_SAMPLE_RATE
+                    )
 
-                    logger.info(f"🎙️ TTS Request | Segment: {text[:50]}...")
-                    await ws.convert(text)
-                    if hasattr(ws, "flush"):
-                        await ws.flush()
+                    while self.is_running:
+                        item = await self.master_tts_queue.get()
+                        if item is None:
+                            break
+                        
+                        # 🎯 V18.7: Handle Cached Audio (Sub-50ms)
+                        if isinstance(item, dict) and item.get("type") == "tts_segment" and "cache_key" in item:
+                            key = item["cache_key"]
+                            segment_id = item["segment_id"]
+                            label = item.get("label", key)
+                            logger.info(f"TTS Segment Queued | id={segment_id} | label={label}")
+                            audio_chunk = self.audio_cache.get(key)
+                            if audio_chunk:
+                                logger.info(f"🚀 PLAYING CACHED AUDIO: {key}")
+                                # Mark as speaking for barge-in detection
+                                now = asyncio.get_event_loop().time()
+                                self._tts_start_time = now
+                                self._last_bot_speak_time = now
+                                self.tts_started = True; self._playing_audio = True
+                                logger.info(f"TTS Segment First Audio | id={segment_id} | label={label} | cached=true")
+                                await self.safe_put((TTS_SAMPLE_RATE, audio_chunk))
+                                logger.info(f"TTS Segment Final Audio | id={segment_id} | label={label} | cached=true")
+                                await self.safe_put({
+                                    "type": "segment_end",
+                                    "segment_id": segment_id,
+                                    "label": label,
+                                })
+                            continue
+                        
+                        # Handle language change signal
+                        if isinstance(item, dict) and "lang" in item:
+                            new_lang = item["lang"]
+                            if new_lang != self.current_tts_lang:
+                                logger.info(f"🔄 Reconfiguring TTS Language: {new_lang}")
+                                await ws.configure(target_language_code=new_lang, speaker="ritu")
+                                self.current_tts_lang = new_lang
+                            continue
 
-                    t0 = asyncio.get_event_loop().time()
-                    leftover = b""
+                        # Execute TTS for the segment
+                        if isinstance(item, dict) and item.get("type") == "tts_segment":
+                            text = item.get("text", "")
+                            segment_id = item["segment_id"]
+                            label = item.get("label", f"segment-{segment_id}")
+                        else:
+                            text = item
+                            segment_id = None
+                            label = "legacy"
+                        logger.info(f"🎙️ TTS Request | Segment: {text[:60]}...")
+                        logger.info(f"TTS Segment Queued | id={segment_id} | label={label} | text={text[:60]}...")
+                        self.tts_started = False
+                        
+                        await ws.convert(text)
+                        if hasattr(ws, "flush"): await ws.flush()
 
-                    # Micro pre-roll ONLY for first sentence (prevents first-word click)
-                    # Subsequent sentences stream immediately to avoid inter-sentence silence gaps
-                    if is_first_sentence:
-                        pre_roll_buffer = b""
-                        pre_roll_size = 2000  # ~40ms — just enough to prevent a click
-                        pre_roll_done = False
-                    else:
-                        pre_roll_done = True  # Skip pre-roll for continuation sentences
-
-                    try:
+                        t0 = asyncio.get_event_loop().time()
+                        leftover = b""
+                        segment_voiced = False
+                        first_audio_logged = False
+                        
                         async for message in ws:
                             is_audio = isinstance(message, AudioOutput) or (hasattr(message, "data") and hasattr(message.data, "audio"))
                             is_event = isinstance(message, EventResponse) or (hasattr(message, "data") and hasattr(message.data, "event_type"))
 
                             if is_audio:
                                 raw_chunk = base64.b64decode(message.data.audio)
-                                chunk = leftover + raw_chunk
-
-                                if len(chunk) % 2 != 0:
-                                    leftover = chunk[-1:]
-                                    chunk = chunk[:-1]
-                                else:
-                                    leftover = b""
-
-                                if chunk.startswith(b'RIFF'):
-                                    chunk = chunk[44:]
+                                if raw_chunk.startswith(b'RIFF') and len(raw_chunk) > 44:
+                                    raw_chunk = raw_chunk[44:]
                                 
-                                if not chunk: 
-                                    continue
+                                chunk = leftover + raw_chunk
+                                if len(chunk) % 2 != 0:
+                                    leftover = chunk[-1:]; chunk = chunk[:-1]
+                                else: leftover = b""
 
-                                if not pre_roll_done:
-                                    pre_roll_buffer += chunk
-                                    if len(pre_roll_buffer) >= pre_roll_size:
-                                        await self.safe_put((TTS_SAMPLE_RATE, pre_roll_buffer))
-                                        pre_roll_done = True
-                                        self.tts_started = True
-                                        self._tts_start_time = asyncio.get_event_loop().time()
-                                    continue
-
-                                await self.safe_put((TTS_SAMPLE_RATE, chunk))
+                                if chunk:
+                                    if not segment_voiced:
+                                        now = asyncio.get_event_loop().time()
+                                        self._tts_start_time = now
+                                        self._last_bot_speak_time = now # 🎯 Update for echo suppression
+                                        self.tts_started = True; self._playing_audio = True
+                                        segment_voiced = True
+                                    
+                                    if segment_voiced and not first_audio_logged:
+                                        logger.info(
+                                            f"TTS Segment First Audio | id={segment_id} | label={label} | latency_ms={(asyncio.get_event_loop().time() - t0) * 1000:.0f}"
+                                        )
+                                        first_audio_logged = True
+                                    await self.safe_put((TTS_SAMPLE_RATE, chunk))
 
                             elif is_event and message.data.event_type == "final":
                                 latency = (asyncio.get_event_loop().time() - t0) * 1000
                                 logger.info(f"✅ TTS Segment Done | Latency: {latency:.0f}ms")
+                                logger.info(f"TTS Segment Final Audio | id={segment_id} | label={label} | latency_ms={latency:.0f}")
+                                if segment_id is not None:
+                                    await self.safe_put({
+                                        "type": "segment_end",
+                                        "segment_id": segment_id,
+                                        "label": label,
+                                    })
                                 break
 
-                    except Exception as e:
-                        logger.warning(f"⚠️ TTS Stream Interrupted: {e}")
-                    finally:
-                        # Ensure any partial audio is played
-                        if not pre_roll_done and pre_roll_buffer:
-                            await self.safe_put((TTS_SAMPLE_RATE, pre_roll_buffer))
-                            pre_roll_done = True
-                            self.tts_started = True
-                            self._tts_start_time = asyncio.get_event_loop().time()
-                        
-                        is_first_sentence = False
-        except Exception:
-            logger.error(f"❌ TTS Worker Fatal Error:\n{traceback.format_exc()}")
-        finally:
-            self._playing_audio = False
-            logger.info("🛑 TTS Session Worker Closed")
+            except Exception as e:
+                logger.error(f"⚠️ TTS Manager Error: {type(e).__name__}: {e}. Reconnecting...")
+                await asyncio.sleep(2)
 
-    async def process_llm_tts(self, text):
-        # Cancel any previous active thinking task to prevent overlap
-        if self.active_thinking_task and not self.active_thinking_task.done():
-            self.active_thinking_task.cancel()
+    async def process_llm_tts(self, text: str, utterance_id: int):
+        """
+        AI Pipeline optimized for Persistent TTS and Deduplicated Routing.
+        """
+        if not text:
+            return
+        if utterance_id != self.current_utterance_id:
+            logger.info(f"Skipping stale utterance {utterance_id}")
+            return
         
+        # 🟢 1. ROUTER DEDUPLICATION
+        from app.agent.orchestrator import get_fast_speculative_intent
+        if not self._processed_intent:
+            intent = get_fast_speculative_intent(text)
+            if intent:
+                logger.info(f"⚡ Rule-based Router Match: {intent}")
+                self._processed_intent = True
+
+        # Detect Language
+        query_lang = "en-IN"
+        if any("\u0900" <= c <= "\u097f" for c in text): query_lang = "hi-IN"
+        
+        # Update TTS Manager language
+        await self.master_tts_queue.put({"lang": query_lang})
+
         self.active_thinking_task = asyncio.current_task()
         
         try:
             self.bot_speaking = True
-            self.current_bot_text = ""
-            self.tts_started = False
-            self._tts_start_time = asyncio.get_event_loop().time()
+            token_count = 0; segment_count = 0
+            full_response = ""; tts_buffer = ""
+            last_spoken_segment_id = None
 
-            full_response = ""
-            tts_buffer = ""
-            token_count = 0
-            segment_count = 0
-
-            # Start persistent TTS worker
-            sentence_queue = asyncio.Queue()
-            worker_task = asyncio.create_task(self._tts_session_worker(sentence_queue))
-            self.current_tasks.append(worker_task)
-
-            async for chunk in run_agent_stream(text, history=self.history[:-1]):
+            async for chunk in run_agent_stream(text, self.history[:-1]):
                 # -------------------------
                 # SPECULATIVE FILLER (V15.0)
                 # -------------------------
@@ -1300,75 +1468,93 @@ class RealtimeEngine:
                     if chunk.get("type") == "intent":
                         filler = chunk.get("filler")
                         if filler:
-                            logger.info(f"📤 Speculative Filler: {filler}")
-                            await sentence_queue.put(filler)
+                            if query_lang == "hi-IN" and "moment" in filler:
+                                filler = "एक क्षण रुकें, मैं जानकारी निकाल रहा हूँ।"
+                            
+                            # 🎯 LATENCY FIX: Check Audio Cache for fillers
+                            cache_map = {
+                                "One moment": "fetching_data",
+                                "एक क्षण": "fetching_data_hi" # Example
+                            }
+                            found_cache = False
+                            for key, cache_name in cache_map.items():
+                                if key in filler and cache_name in self.audio_cache:
+                                    logger.info(f"⚡ CACHE HIT (Speculative): {cache_name}")
+                                    filler_item, _, _ = self._new_segment(
+                                        cache_name,
+                                        cache_key=cache_name,
+                                    )
+                                    await self.master_tts_queue.put(filler_item)
+                                    found_cache = True
+                                    break
+                            
+                            if not found_cache:
+                                logger.info(f"📤 Speculative Filler ({query_lang}): {filler}")
+                                filler_item, _, _ = self._new_segment(
+                                    "speculative-filler",
+                                    text=filler,
+                                )
+                                await self.master_tts_queue.put(filler_item)
                     continue
 
                 token = chunk
                 full_response += token
-                self.current_bot_text = full_response
                 tts_buffer += token
                 token_count += 1
 
-                # TOKEN TRACE: log every 10 tokens to avoid flooding
-                if token_count % 10 == 0:
-                    logger.debug(f"📝 Tokens received: {token_count} | Buffer: {len(tts_buffer)} chars")
+                if utterance_id != self.current_utterance_id:
+                    logger.info(f"Stopping stale utterance stream {utterance_id}")
+                    return
 
-                # Smarter Splitting Logic (V12.6)
-                # Split on hard sentence enders, avoiding list numbers (1., 2., 3.)
-                # We check the buffer end to be more robust against token boundaries
-                has_ender = any(tts_buffer.endswith(e) for e in (". ", "! ", "? ", ".\n", "!\n", "?\n", "\n"))
-                
-                if has_ender:
-                    # Don't split if the buffer ends with an enumeration like "1. "
-                    match_enum = re.search(r"\b\d+\.\s*$", tts_buffer)
-                    if not match_enum:
-                        clean_segment = clean_tts_text(tts_buffer)
-                        if clean_segment.strip():
-                            segment_count += 1
-                            logger.info(f"📤 TTS Segment [{segment_count}]: {clean_segment[:80]}...")
-                            await sentence_queue.put(clean_segment)
-                            tts_buffer = ""
-                
-                # Hard fallback: if buffer exceeds 500 chars without a natural break,
-                # find the last comma or space to avoid splitting mid-word.
-                elif len(tts_buffer) > 500:
-                    # Try to find a natural break (comma or space) near the end
-                    split_at = max(
-                        tts_buffer.rfind(", ", 0, 500),
-                        tts_buffer.rfind(" ", 450, 510),
-                    )
-                    if split_at > 50:  # Only split if we found a good break point
-                        chunk_to_send = tts_buffer[:split_at + 1]
-                        tts_buffer = tts_buffer[split_at + 1:]
-                    else:
-                        chunk_to_send = tts_buffer
-                        tts_buffer = ""
-                    clean_segment = clean_tts_text(chunk_to_send)
-                    if clean_segment:
+                while True:
+                    sentence, remainder = extract_tts_segment(tts_buffer)
+                    if not sentence:
+                        break
+
+                    tts_buffer = remainder
+                    clean_segment = clean_tts_text(sentence, preserve_punctuation=True)
+                    if clean_segment.strip():
                         segment_count += 1
-                        logger.info(f"📤 TTS Segment [{segment_count}] (fallback): {clean_segment[:80]}...")
-                        await sentence_queue.put(clean_segment)
+                        logger.info(f"📤 TTS Segment [{segment_count}]: {clean_segment[:70]}...")
+                        segment_item, last_spoken_segment_id, _ = self._new_segment(
+                            f"response-{segment_count}",
+                            text=clean_segment,
+                        )
+                        await self.master_tts_queue.put(segment_item)
 
-            # Send any remaining buffer
+            # Final Flush
             if tts_buffer.strip():
-                clean_segment = clean_tts_text(tts_buffer)
-                if clean_segment:
+                clean_segment = clean_tts_text(tts_buffer, preserve_punctuation=True)
+                if clean_segment.strip():
                     segment_count += 1
-                    logger.info(f"📤 TTS Segment [{segment_count}] (tail): {clean_segment[:80]}...")
-                    await sentence_queue.put(clean_segment)
+                    segment_item, last_spoken_segment_id, _ = self._new_segment(
+                        f"response-{segment_count}",
+                        text=clean_segment,
+                    )
+                    await self.master_tts_queue.put(segment_item)
 
-            logger.info(f"✅ LLM Stream Done | Tokens: {token_count} | Segments queued: {segment_count} | Response length: {len(full_response)} chars")
-            logger.debug(f"📝 Full response: {full_response}")
+            logger.info(f"✅ LLM Done | Tokens: {token_count} | Segments: {segment_count}")
 
-            await sentence_queue.put(None) # Sentinel
+            # 🎯 V18.7: Add closing phrases from cache for 0-latency end of turn (Drive-Thru style)
+            if last_spoken_segment_id is not None:
+                await self._wait_for_segment_playback(last_spoken_segment_id)
+
+            if segment_count > 0:
+                disclaimer_item, _, _ = self._new_segment(
+                    "security-disclaimer",
+                    cache_key="security_disclaimer",
+                )
+                anything_else_item, _, _ = self._new_segment(
+                    "anything-else",
+                    cache_key="anything_else",
+                )
+                await self.master_tts_queue.put(disclaimer_item)
+                await self.master_tts_queue.put(anything_else_item)
 
             async with self.lock:
                 if self.history and self.history[-1][1] == "🤔 Thinking...":
                     self.history[-1][1] = full_response
                 await self.push_chat_event()
-
-            await worker_task # Ensure all audio is played before finishing turn
 
         finally:
             self.bot_speaking = False
@@ -1376,10 +1562,17 @@ class RealtimeEngine:
             self._playing_audio = False
 
     async def safe_put(self, item):
+        """
+        Put items into the outbound queue with backpressure support.
+        🔥 CRITICAL: We now AWAIT the put. This provides the necessary
+        backpressure to stop the TTS session worker if the audio bridge is full.
+        """
         try:
-            self.audio_out_queue.put_nowait(item)
-        except asyncio.QueueFull:
-            logger.warning("⚠️ Dropping audio")
+            await self.audio_out_queue.put(item)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.error(f"⚠️ Error putting to audio_out_queue: {e}")
 
     async def push_chat_event(self):
         await self.safe_put({
@@ -1394,12 +1587,17 @@ class RealtimeEngine:
     async def cancel_all(self, reason="Unknown"):
         logger.info(f"🛑 CANCELLING ALL TASKS | Reason: {reason}")
         
-        # Cancel all background tasks
+        # 1. STOP BOT SPEECH IMMEDIATELY (VAD 2.0 Cleanup)
+        # Prevents bot from "trailing off" for 2-3 seconds after being interrupted
+        if hasattr(self, "audio_track") and self.audio_track:
+            self.audio_track.stop()
+
+        # 2. Cancel all background LLM/TTS tasks
         for t in self.current_tasks:
             t.cancel()
         self.current_tasks.clear()
 
-        # DRAIN THE AUDIO OUT QUEUE
+        # 3. DRAIN THE AUDIO OUT QUEUE
         # This prevents old audio frames from playing when a new turn starts
         while not self.audio_out_queue.empty():
             try:
@@ -1407,9 +1605,14 @@ class RealtimeEngine:
             except:
                 break
         
+        # 4. Reset state flags
+        self.current_bot_text = "" # Clear partially generated text
         self._playing_audio = False
         self.bot_speaking = False
         self.tts_started = False
+        for event in self._segment_playback_events.values():
+            event.set()
+        self._segment_playback_events.clear()
         
         # SEND STOP SIGNAL TO WEBRTC BRIDGE
         # This clears the BotAudioTrack's internal 1.5s buffer
@@ -1417,5 +1620,9 @@ class RealtimeEngine:
 
     async def close(self):
         self.is_running = False
+        try:
+            self.master_tts_queue.put_nowait(None)
+        except asyncio.QueueFull:
+            pass
         await self.stt.close()
         logger.info("🛑 Engine closed")

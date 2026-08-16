@@ -182,3 +182,38 @@ async def get_online_pl_advantages():
         "source": url,
         "content_fetched": live_content
     }
+
+async def universal_bank_search(query: str):
+    """
+    Intelligent universal search for any ICICI banking product or topic.
+    Uses the query to determine the best URL and scrapes it.
+    """
+    logger.info(f"🔍 Universal Search | Query: {query}")
+    
+    # 📝 Keyword-to-URL Mapping for common hubs
+    # This helps the scraper start at the most relevant high-level page
+    hubs = {
+        "loan": "https://www.icicibank.com/personal-banking/loans",
+        "deposit": "https://www.icicibank.com/personal-banking/deposits",
+        "card": "https://www.icicibank.com/personal-banking/cards",
+        "account": "https://www.icicibank.com/personal-banking/accounts",
+        "investment": "https://www.icicibank.com/personal-banking/investments",
+        "nri": "https://www.icicibank.com/nri-banking",
+        "business": "https://www.icicibank.com/business-banking",
+    }
+    
+    selected_url = hubs["loan"] # Default to loans as it's the most common query
+    query_lower = query.lower()
+    for key, url in hubs.items():
+        if key in query_lower:
+            selected_url = url
+            break
+            
+    live_content = await scrape_icici_live(selected_url)
+    
+    return {
+        "topic": query,
+        "source": selected_url,
+        "content_fetched": live_content,
+        "message": f"I've fetched the latest official details about {query} from our {selected_url} portal."
+    }
